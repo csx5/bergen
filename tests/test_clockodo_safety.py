@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""
+Umfassende Sicherheits-, Datenschutz- und Funktionstests fuer alle Module des Berichtsheft-Generators.
+Verwendet ausschliesslich rein fiktive Testdaten (keine echten Kundendaten).
+"""
+
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import io
+import os
+import stat
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import pymupdf
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_DIR))
+
+import berichtsheft  # noqa: E402
+import clockodo_api  # noqa: E402
+import clockodo_ocr  # noqa: E402
+import llm_writer  # noqa: E402
+import pdf_filler  # noqa: E402
+import school_loader  # noqa: E402
+
+
+def test_01_ast_read_only_and_no_redirects() -> None:
+    src = (PROJECT_DIR / "clockodo_api.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    # Keine anderen HTTP-/Subprocess-Module in clockodo_api.py erlaubt
+    forbidden_imports = {"urllib", "http", "httpx", "aiohttp", "subprocess", "socket"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_imports, f"Verbotener Import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_imports, f"Verbotener Import: {node.module}"
+
+    forbidden_methods = {"post", "put", "patch", "delete", "request", "Session"}
+    http_calls = []
+    saw_allow_redirects_false = False
+    saw_verify_true = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "requests":
+                http_calls.append(node.func.attr)
+                assert node.func.attr not in forbidden_methods, f"Verbotene HTTP-Methode: {node.func.attr}"
+                for kw in node.keywords:
+                    if kw.arg == "allow_redirects" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                        saw_allow_redirects_false = True
+                    if kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        saw_verify_true = True
+
+    assert http_calls == ["get"], f"Erwartet nur ['get'], gefunden: {http_calls}"
+    assert saw_allow_redirects_false, "allow_redirects=False fehlt in requests.get()"
+    assert saw_verify_true, "verify=True fehlt in requests.get()"
+    print("[PASS] 01. AST-Audit: nur ein requests.get(allow_redirects=False, verify=True), keine fremden HTTP-Module")
+
+
+def test_02_allowlist_and_redirect_blocking() -> None:
+    creds = clockodo_api.ClockodoCredentials("azubi@example.com", "dummy_key")
+    for bad in ("/api/v2/entries/123", "/api/v2/clock", "/api/v2/users/42", "/api/v2/customers"):
+        try:
+            clockodo_api._api_get(bad, creds)
+            raise AssertionError(f"Endpunkt haette blockiert werden muessen: {bad}")
+        except ValueError as exc:
+            assert "Blockiert" in str(exc)
+
+    # Redirect (302) muss hart geblockt werden
+    fake_resp = MagicMock()
+    fake_resp.status_code = 302
+    with patch("clockodo_api.requests.get", return_value=fake_resp):
+        try:
+            clockodo_api._api_get("/api/v4/users/me", creds)
+            raise AssertionError("HTTP 302 Redirect haette blockiert werden muessen")
+        except RuntimeError as exc:
+            assert "Redirect" in str(exc)
+
+    # Ungueltiges JSON muss sauber abgefangen werden
+    bad_json_resp = MagicMock()
+    bad_json_resp.status_code = 200
+    bad_json_resp.raise_for_status.return_value = None
+    bad_json_resp.json.side_effect = ValueError("No JSON")
+    with patch("clockodo_api.requests.get", return_value=bad_json_resp):
+        try:
+            clockodo_api._api_get("/api/v4/users/me", creds)
+            raise AssertionError("Ungueltiges JSON haette RuntimeError werfen muessen")
+        except RuntimeError as exc:
+            assert "JSON" in str(exc)
+
+    print("[PASS] 02. Allowlist, Redirect-Blockade (302) und JSON-Validierung funktionieren")
+
+
+def test_03_config_atomic_permissions_and_injection_guard() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        cfg = Path(td) / "sub" / "clockodo.env"
+        clockodo_api.ensure_config_template(cfg)
+        assert clockodo_api.load_credentials(cfg) is None
+        assert stat.S_IMODE(os.stat(cfg).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(cfg.parent).st_mode) == 0o700
+
+        # Zeilenumbruch-Injection muss abgelehnt werden
+        try:
+            clockodo_api.save_credentials("azubi@example.com\nEVIL=1", "key", cfg)
+            raise AssertionError("Zeilenumbruch in Credentials haette ValueError werfen muessen")
+        except ValueError:
+            pass
+
+        clockodo_api.save_credentials("azubi@example.com", "secret_key_123", cfg)
+        assert stat.S_IMODE(os.stat(cfg).st_mode) == 0o600
+        loaded = clockodo_api.load_credentials(cfg)
+        assert loaded == clockodo_api.ClockodoCredentials("azubi@example.com", "secret_key_123")
+    print("[PASS] 03. Atomares Schreiben (0700/0600), Injection-Schutz & Config-Laden bestanden")
+
+
+def test_04_fetch_week_reports_privacy_pagination_and_users() -> None:
+    creds = clockodo_api.ClockodoCredentials("azubi@example.com", "dummy_key")
+    fake_pages = {
+        1: {
+            "paging": {"current_page": 1, "count_pages": 2},
+            "entries": [
+                {
+                    "users_id": 42,
+                    "customers_name": "Alpha Beispiel GmbH",
+                    "projects_name": "Nordprojekt",
+                    "services_name": "Support (Techniker in Ausbildung)",
+                    "text": "#12345 Outlook Synchronisierungsprobleme Frau Anna Muster an pc990001",
+                    "time_since": "2026-09-15T06:00:00Z",
+                    "time_until": "2026-09-15T07:00:00Z",
+                    "duration": 3600,
+                },
+                {
+                    "users_id": 42,
+                    "customers_name": "Eigene Firma GbR",
+                    "services_name": "interne Arbeitszeit (nicht am Kunden)",
+                    "text": "",
+                    "time_since": "2026-09-15T07:00:00Z",
+                    "time_until": "2026-09-15T14:00:00Z",
+                    "duration": 25200,
+                },
+                {
+                    "users_id": 99,
+                    "customers_name": "Kollegenkunde AG",
+                    "services_name": "Support",
+                    "text": "#99999 Kollegen-Aufgabe darf nie erscheinen",
+                    "time_since": "2026-09-15T08:00:00Z",
+                    "time_until": "2026-09-15T10:00:00Z",
+                    "duration": 7200,
+                },
+                {
+                    "users_id": 42,
+                    "customers_name": "Beta GmbH",
+                    "services_name": "Support",
+                    "text": "#11111 Laufende Stoppuhr",
+                    "time_since": "2026-09-15T14:00:00Z",
+                    "time_until": None,
+                    "duration": None,
+                },
+                {
+                    "users_id": 42,
+                    "customers_name": "Vorwoche GmbH",
+                    "services_name": "Support",
+                    "text": "#12345 Vorwoche",
+                    "time_since": "2026-09-13T21:30:00Z",
+                    "time_until": "2026-09-13T21:59:00Z",
+                    "duration": 1740,
+                },
+            ],
+        },
+        2: {
+            "paging": {"current_page": 2, "count_pages": 2},
+            "entries": [
+                {
+                    "users_id": "42",  # String-ID muss auch sicher erkannt werden
+                    "customers_name": "Gamma GmbH",
+                    "services_name": "Wartung",
+                    "text": "#12346 NAS001 nicht erreichbar",
+                    "time_since": "2026-09-16T07:00:00Z",
+                    "time_until": "2026-09-16T08:00:00Z",
+                    "duration": 3600,
+                },
+            ],
+        },
+    }
+
+    def fake_api_get(endpoint, _creds, params=None, timeout=20, max_retries=2):
+        if endpoint == "/api/v4/users/me":
+            return {"data": {"id": 42}}
+        if endpoint == "/api/v3/customers":
+            return {"data": [{"name": "Alpha Beispiel GmbH"}], "paging": {"count_pages": 1}}
+        if endpoint == "/api/v2/entries":
+            assert params["filter[users_id]"] == 42
+            return fake_pages[params["page"]]
+        raise AssertionError(f"Unerwarteter Endpunkt: {endpoint}")
+
+    with patch.object(clockodo_api, "_api_get", side_effect=fake_api_get):
+        reports = clockodo_api.fetch_week_reports(dt.date(2026, 9, 14), creds)
+
+    assert len(reports) == 2
+    d1, d2 = reports
+    assert d1.date == "2026-09-15"
+    assert d1.day_total_minutes == 480
+    assert d1.ticket_minutes == 60
+    assert d1.skipped_internal == 1
+    assert len(d1.entries) == 1
+    assert "Anna" not in d1.entries[0].task and "Muster" not in d1.entries[0].task
+    assert "pc990001" not in d1.entries[0].task
+    assert d2.date == "2026-09-16" and d2.entries[0].task == "NAS-System nicht erreichbar"
+    print("[PASS] 04. User-Filter, Pagination, interne Stunden, Stoppuhr & Wochengrenzen bestanden")
+
+
+def test_05_advanced_scrubber_short_names_umlauts_genitive_pii() -> None:
+    blocklist = clockodo_api.build_customer_blocklist(
+        [
+            "ABC GmbH",
+            "Dr. Ott Praxis",
+            "Schulze-Meier Technik GmbH",
+            "Müller Druckservice GmbH",
+            "Nordlicht Systemhaus",
+        ]
+    )
+    # 3-Buchstaben-Kunde + Genitiv + Bindestrich-Teilname + Umlaut-Variante
+    s1 = clockodo_api.scrub_customer_terms("Wartung bei ABC und Otts Drucker eingerichtet", blocklist)
+    assert "abc" not in s1.lower() and "ott" not in s1.lower(), f"Leak s1: {s1}"
+    assert "Drucker" in s1, f"IT-Wort Drucker wurde faelschlich geloescht: {s1}"
+
+    s2 = clockodo_api.scrub_customer_terms("Anfragen von Meier bearbeitet bei Mueller", blocklist)
+    assert "meier" not in s2.lower() and "mueller" not in s2.lower(), f"Leak s2: {s2}"
+    assert "von bearbeitet" not in s2.lower(), f"Verwaiste Praeposition in s2: {s2}"
+
+    # Multi-Wort-Anreden, E-Mail, Telefon, UNC-Pfad, interne IP, Asset-Code
+    s3 = clockodo_ocr._sanitize_task_text(
+        "#12345 Hilfe fuer Herr Dr. Max Beispiel (max@beispiel.de, 0123/456789) "
+        r"an \\srv-kunde\daten 192.168.10.20 (prod02) [Gruppe 2]"
+    )
+    for leaked in ("Max", "Beispiel", "beispiel.de", "0123", "srv-kunde", "192.168", "prod02", "Gruppe 2", "#12345"):
+        assert leaked not in s3, f"PII-Leak ({leaked}) in s3: {s3}"
+    # Globaler 3-Buchstaben-Kunde ("PCS GmbH") darf "Mini-PCs" NICHT zerstoeren!
+    bl_global = clockodo_api.build_customer_blocklist(["Alpha GmbH"], global_names=["PCS GmbH", "Bauer Nord"])
+    s4 = clockodo_api.scrub_customer_terms("Austausch eines Mini-PCs bei Alpha GmbH", bl_global)
+    assert "Mini-PCs" in s4 and "Alpha" not in s4, f"Mini-PCs beschaedigt in s4: {s4}"
+    print("[PASS] 05. Erweiterter Scrubber (3-Buchstaben, Bindestrich, Umlaut, Genitiv, E-Mail, UNC, Mini-PCs) bestanden")
+
+
+def test_06_dst_safe_utc_interval_merging() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    # Herbst-Zeitumstellung 2026-10-25: 01:30 CEST (UTC 23:30) bis 03:30 CET (UTC 02:30) = 3 echte Stunden (10800s)
+    t_start = dt.datetime(2026, 10, 25, 1, 30, tzinfo=berlin, fold=0)
+    t_end = dt.datetime(2026, 10, 25, 3, 30, tzinfo=berlin, fold=1)
+    assert clockodo_api._merged_interval_seconds([(t_start, t_end)]) == 10800
+
+    # Ueberlappendes 5-Minuten-Intervall darf nicht doppelt zaehlen
+    a0 = dt.datetime(2026, 9, 23, 12, 30, tzinfo=dt.timezone.utc)
+    a1 = dt.datetime(2026, 9, 23, 14, 0, tzinfo=dt.timezone.utc)
+    b0 = dt.datetime(2026, 9, 23, 13, 0, tzinfo=dt.timezone.utc)
+    b1 = dt.datetime(2026, 9, 23, 13, 5, tzinfo=dt.timezone.utc)
+    assert clockodo_api._merged_interval_seconds([(a0, a1), (b0, b1)]) == 5400
+    print("[PASS] 06. UTC-Intervall-Verschmelzung inkl. DST-Zeitumstellung exakt korrekt")
+
+
+def test_07_school_date_parser_and_pptx_sorting() -> None:
+    # Negativtests fuer Kapitelnummern und IPs
+    for bad in ("Aufgabe 2.10 Netzwerke", "Lernfeld 5.10", "10.5.3 Routing", "192.168.10.1"):
+        assert school_loader._extract_date_from_filename(bad, default_year=2026) is None, f"Fehlmatch bei {bad}"
+
+    # Positivtests inkl. Kapitelnummer vor echtem Datum & Vorjahres-Plausibilitaet
+    assert school_loader._extract_date_from_filename("Kapitel 1.2 - 14.09.26", 2026) == dt.date(2026, 9, 14)
+    assert school_loader._extract_date_from_filename("Aufgaben 28.09", 2026, fallback_mtime_date=dt.date(2026, 9, 28)) == dt.date(2026, 9, 28)
+    # Vorjahresdatei darf nicht als 2026 gematcht werden
+    old = school_loader._extract_date_from_filename("Notizen 14.09", 2026, fallback_mtime_date=dt.date(2025, 9, 14))
+    assert old == dt.date(2025, 9, 14), f"Vorjahr falsch erkannt: {old}"
+
+    # PPTX numerische Sortierung (slide1, slide2, ..., slide10, slide11)
+    with tempfile.TemporaryDirectory() as td:
+        pptx_path = Path(td) / "test.pptx"
+        with zipfile.ZipFile(pptx_path, "w") as zf:
+            for idx in (1, 10, 2, 11, 3):
+                zf.writestr(
+                    f"ppt/slides/slide{idx}.xml",
+                    f'<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                    f'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                    f"<a:t>FOLIE_{idx}</a:t></p:sld>",
+                )
+        txt = school_loader._read_pptx_text(pptx_path)
+        assert txt.splitlines() == ["FOLIE_1", "FOLIE_2", "FOLIE_3", "FOLIE_10", "FOLIE_11"]
+    print("[PASS] 07. Schul-Datumsparser (ohne Fehlmatches) & numerische PPTX-Sortierung bestanden")
+
+
+def test_08_holiday_and_betriebswoche_diagnosis() -> None:
+    msg_hol, warn_hol = school_loader.diagnose_missing_school(dt.date(2026, 10, 5), {})
+    assert not warn_hol and "Herbstferien" in msg_hol
+
+    msg_ost, warn_ost = school_loader.diagnose_missing_school(dt.date(2026, 3, 30), {})
+    assert not warn_ost and "Osterferien" in msg_ost
+
+    # Montag frei, aber 40h an 5 Tagen (z. B. Sa gearbeitet): darf NICHT behaupten "Am Montag gearbeitet"
+    msg_full, warn_full = school_loader.diagnose_missing_school(
+        dt.date(2026, 9, 21),
+        {"2026-09-22": 600, "2026-09-23": 600, "2026-09-24": 600, "2026-09-25": 600},
+    )
+    assert not warn_full and "Am Montag" not in msg_full
+
+    msg_miss, warn_miss = school_loader.diagnose_missing_school(
+        dt.date(2026, 9, 14),
+        {"2026-09-15": 480, "2026-09-16": 480, "2026-09-17": 480, "2026-09-18": 480},
+    )
+    assert warn_miss and "ACHTUNG" in msg_miss
+    print("[PASS] 08. RLP-Ferien (inkl. Osterferien 2026), Betriebswoche & Warnung bestanden")
+
+
+def test_09_json_extraction_and_weighted_aggregation() -> None:
+    # Verschachtelte / zusaetzliche Klammern + ANSI + Code-Fence
+    raw = "\x1b[32mHinweis {irrelevant}\x1b[0m\n```json\n{\"betrieblich\": [\"Punkt A\"], \"berufsschule\": [\"Thema 1\"]}\n```"
+    parsed = llm_writer._extract_json_block(raw)
+    assert parsed["betrieblich"] == ["Punkt A"] and parsed["berufsschule"] == ["Thema 1"]
+
+    # Gewichtung aggregiert gleiche Aufgaben und sortiert absteigend nach Minuten
+    weighted = llm_writer.aggregate_weighted_tasks(
+        [("Outlook-Support", 15), ("Server-Migration", 180), ("outlook-support", 45)]
+    )
+    assert weighted[0] == "[180 min] Server-Migration"
+    assert weighted[1] == "[60 min] Outlook-Support"
+    # Qwen3 Payload deaktiviert Thinking-Overhead & <think>-Bloecke werden sicher entfernt
+    q3_payload = llm_writer._ollama_chat_payload("qwen3:8b", [{"role": "user", "content": "hi"}], 0.2, 512)
+    assert q3_payload.get("think") is False
+    g3_payload = llm_writer._ollama_chat_payload("gemma3:4b", [{"role": "user", "content": "hi"}], 0.2, 512)
+    assert "think" not in g3_payload
+    assert llm_writer._clean_llm_output("<think>Geheimer Gedanke</think>\n- Einrichtung abgeschlossen") == [
+        "- Einrichtung abgeschlossen"
+    ]
+    print("[PASS] 09. Robustes JSON-Parsing, Dauer-Gewichtung & Qwen3 No-Think-Handling bestanden")
+
+
+def test_10_week_resolver_batch_parser_and_40h_norm() -> None:
+    assert berichtsheft._resolve_api_week_monday(38, 2026, None) == dt.date(2026, 9, 14)
+    assert berichtsheft._resolve_api_week_monday(None, None, "16.09.26") == dt.date(2026, 9, 14)
+
+    # KW 53 in einem 52-Wochen-Jahr (2025) muss sauberen ValueError werfen
+    try:
+        berichtsheft._resolve_api_week_monday(53, 2025, None)
+        raise AssertionError("KW 53 im Jahr 2025 haette ValueError werfen muessen")
+    except ValueError:
+        pass
+
+    assert berichtsheft.parse_kw_specs(["39-41,45", "41"]) == [39, 40, 41, 45]
+    assert berichtsheft.compute_normalized_betrieb_hours(0.0, 0.0) == 40.0
+    assert berichtsheft.compute_normalized_betrieb_hours(8.0, 0.0) == 32.0
+    assert berichtsheft.compute_normalized_betrieb_hours(8.0, 0.5) == 31.5
+    print("[PASS] 10. Wochenaufloesung (inkl. KW 53 Guard), Batch-Parser & 40-Stunden-Norm bestanden")
+
+
+def _create_synthetic_template_pdf(path: Path) -> Path:
+    """Erstellt eine leere AcroForm-Testvorlage, damit Tests auch ohne echte IHK-PDF laufen."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    fields = [
+        ("Ausbildungswoche vom", pymupdf.Rect(70, 180, 230, 210)),
+        ("bis zum", pymupdf.Rect(240, 180, 400, 210)),
+        ("Ausbildungsjahr", pymupdf.Rect(70, 135, 230, 165)),
+        ("Betriebliche Tätigkeiten", pymupdf.Rect(68, 283, 469, 416)),
+        ("Stunden", pymupdf.Rect(469, 283, 526, 416)),
+        ("Unterweisungen, betrieblicher Unterricht, sonstige Schulungen", pymupdf.Rect(68, 430, 469, 562)),
+        ("Stunden_1", pymupdf.Rect(469, 430, 526, 562)),
+        ("Themen des Berufsschulunterrichts", pymupdf.Rect(68, 575, 469, 708)),
+        ("Stunden_2", pymupdf.Rect(469, 575, 526, 708)),
+        ("Datum Unterschrift Auszubildender", pymupdf.Rect(70, 717, 310, 747)),
+    ]
+    for name, rect in fields:
+        w = pymupdf.Widget()
+        w.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        w.field_name = name
+        w.rect = rect
+        w.text_fontsize = 10
+        page.add_widget(w)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def test_11_fail_closed_privacy_and_overwrite_protection() -> None:
+    # Ohne TTY muss _confirm_before_agy fail-closed False zurueckgeben
+    with patch.object(sys.stdin, "isatty", return_value=False):
+        ok, _ = berichtsheft._confirm_before_agy(["- Test"], [], "gemini-4-hydrogen-low")
+        assert ok is False, "_confirm_before_agy muss ohne TTY fail-closed False liefern"
+
+    # PDF-Roundtrip, WinAnsi-Normalisierung, Ueberlauf-Warnung & Ueberschreibschutz
+    with tempfile.TemporaryDirectory() as td:
+        tpl_pdf = _create_synthetic_template_pdf(Path(td) / "vorlage.pdf")
+        out_pdf = Path(td) / "Berichtsheft_kw99.pdf"
+        saved_path, warns = pdf_filler.fill_berichtsheft_pdf(
+            output_path=out_pdf,
+            betrieblich_bullets=["- Outlook–Synchronisation „getestet“ -> ok", "- Grundeinrichtung eines Computers"],
+            betrieblich_hours="32",
+            week_from="2026-09-14",
+            week_to="2026-09-18",
+            berufsschule_text="- Programmieren: Grundlagen",
+            berufsschule_hours="8",
+            azubi_date="18.09.2026",
+            template_path=tpl_pdf,
+        )
+        assert saved_path.is_file() and not warns
+
+        with pymupdf.open(str(out_pdf)) as doc:
+            vals = {w.field_name: w.field_value for w in doc[0].widgets()}
+        assert vals["Ausbildungswoche vom"] == "14.09.26"
+        assert vals["bis zum"] == "18.09.26"
+        assert "Outlook-Synchronisation" in vals["Betriebliche Tätigkeiten"]
+        assert "32" in vals["Stunden"] and "8" in vals["Stunden_2"]
+
+        # Bestehendes, datiertes PDF muss im Batch ohne --force geschuetzt sein
+        info = pdf_filler.inspect_existing_pdf(out_pdf)
+        assert info["exists"] is True and info["signed"] is True
+        allowed, reason = berichtsheft._check_overwrite_allowed(out_pdf, force=False, batch_mode=True)
+        assert allowed is False and "unterschrieben" in reason
+
+        # Ueberlauf-Check erkennt > 12 visuelle Zeilen in Box 1
+        overflow_warns = pdf_filler.check_box_overflows(
+            {"Betriebliche Tätigkeiten": "\n".join(f"- Zeile {i} mit etwas Text" for i in range(15))}
+        )
+        assert len(overflow_warns) == 1
+    print("[PASS] 11. Fail-Closed Non-TTY, PDF-Roundtrip, WinAnsi, Ueberlauf- & Ueberschreibschutz bestanden")
+
+
+if __name__ == "__main__":
+    test_01_ast_read_only_and_no_redirects()
+    test_02_allowlist_and_redirect_blocking()
+    test_03_config_atomic_permissions_and_injection_guard()
+    test_04_fetch_week_reports_privacy_pagination_and_users()
+    test_05_advanced_scrubber_short_names_umlauts_genitive_pii()
+    test_06_dst_safe_utc_interval_merging()
+    test_07_school_date_parser_and_pptx_sorting()
+    test_08_holiday_and_betriebswoche_diagnosis()
+    test_09_json_extraction_and_weighted_aggregation()
+    test_10_week_resolver_batch_parser_and_40h_norm()
+    test_11_fail_closed_privacy_and_overwrite_protection()
+    print("\nALLE 11 UMFASSENDEN SICHERHEITS- UND FUNKTIONSTESTS BESTANDEN.")
