@@ -33,8 +33,8 @@ Kombiniert Zeiteintraege aus **Clockodo** (rein lesende REST-API oder lokale Scr
 - Optional: `tesseract` (nur fuer Screenshot-OCR), `rclone` (fuer Google Drive), `agy` (fuer optionalen Cloud-Feinschliff)
 
 ```bash
-git clone https://github.com/csx5/berichtsheft-generator.git
-cd berichtsheft-generator
+git clone https://github.com/csx5/bergen.git
+cd bergen
 uv sync
 ```
 
