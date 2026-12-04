@@ -540,7 +540,9 @@ def test_13_cross_platform_windows_support() -> None:
     ps1_text = (PROJECT_DIR / "install.ps1").read_text(encoding="utf-8")
     sh_text = (PROJECT_DIR / "install.sh").read_text(encoding="utf-8")
     assert ps1_text.isascii(), "install.ps1 sollte fuer PowerShell 5.1 rein ASCII bleiben"
-    assert "tzdata" in (PROJECT_DIR / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject_text = (PROJECT_DIR / "pyproject.toml").read_text(encoding="utf-8")
+    assert "tzdata" in pyproject_text
+    assert "<3.15" in pyproject_text, "requires-python muss <3.15 begrenzen (onnxruntime hat noch keine cp315-Wheels)"
     assert "berichtsheft" in sh_text and "berichtsheft.cmd" in ps1_text
     print("[PASS] 13. Plattformuebergreifende Windows-Integration (APPDATA, Editor, Env, tzdata, Installer) bestanden")
 

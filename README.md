@@ -1,4 +1,4 @@
-# Berichtsheft-Generator (v1.0.1)
+# Berichtsheft-Generator (v1.0.2)
 
 Automatisierter, datenschutzorientierter IHK-Wochenbericht-Generator fuer IT-Auszubildende (Linux, macOS & Windows).
 Kombiniert Zeiteintraege aus **Clockodo** (rein lesende REST-API oder lokale Screenshot-OCR) mit **Berufsschul-Notizen** (z. B. aus Google Drive via `rclone` oder Google Drive for Desktop unter Windows), anonymisiert alle Kundendaten lokal ueber Python + **Ollama (`qwen3:8b`)**, verfeinert optional ueber `agy` und fuellt direkt deine ausfuellbare **IHK-PDF-Vorlage (AcroForm)** aus.
@@ -31,7 +31,7 @@ Kombiniert Zeiteintraege aus **Clockodo** (rein lesende REST-API oder lokale Scr
 
 ## Automatische Installation (alle Abhaengigkeiten)
 
-Die Installationsskripte richten vollautomatisch `uv`, Python >= 3.11 inkl. `.venv` (`pillow`, `pymupdf`, `requests`, sowie `tzdata` unter Windows), **Ollama + `qwen3:8b`**, **Tesseract-OCR (inkl. Deutsch/Englisch)** sowie den globalen Befehl `berichtsheft` ein und fuehren am Ende den Selbsttest aus.
+Die Installationsskripte richten vollautomatisch `uv`, Python 3.11-3.14 inkl. `.venv` (`pillow`, `pymupdf`, `requests`, sowie `tzdata` unter Windows), **Ollama + `qwen3:8b`**, **Tesseract-OCR (inkl. Deutsch/Englisch)** sowie den globalen Befehl `berichtsheft` ein und fuehren am Ende den Selbsttest aus.
 
 ### Linux / macOS (`install.sh`)
 

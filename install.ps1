@@ -322,11 +322,16 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 Write-Ok "uv bereit ($(& uv --version))"
 
 # 3. Python-Umgebung & Pakete (pillow, pymupdf, requests, tzdata) einrichten
-Write-Info "Synchronisiere Python-Umgebung (.venv inkl. tzdata fuer Windows) ueber uv sync..."
+Write-Info "Synchronisiere Python-Umgebung (.venv mit Python 3.11-3.14 inkl. tzdata fuer Windows) ueber uv sync..."
 Push-Location $InstallDir
 try {
-    & uv sync
-    if ($LASTEXITCODE -ne 0) { throw "uv sync fehlgeschlagen (Exit-Code $LASTEXITCODE)." }
+    & uv sync --python ">=3.11,<3.15"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "uv sync fehlgeschlagen - erstelle .venv mit Python 3.13 sauber neu..."
+        if (Test-Path ".venv") { Remove-Item -Path ".venv" -Recurse -Force -ErrorAction SilentlyContinue }
+        & uv sync --python 3.13
+        if ($LASTEXITCODE -ne 0) { throw "uv sync fehlgeschlagen (Exit-Code $LASTEXITCODE)." }
+    }
 } finally {
     Pop-Location
 }

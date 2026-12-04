@@ -409,10 +409,14 @@ prepare_repo() {
 }
 
 setup_python_env() {
-  log_info "Synchronisiere Python-Umgebung (.venv) ueber uv sync..."
+  log_info "Synchronisiere Python-Umgebung (.venv mit Python 3.11-3.14) ueber uv sync..."
   (
     cd "$INSTALL_DIR"
-    uv sync
+    if ! uv sync --python ">=3.11,<3.15"; then
+      log_warn "uv sync fehlgeschlagen - erstelle .venv mit Python 3.13 sauber neu..."
+      rm -rf .venv
+      uv sync --python 3.13
+    fi
   )
   if [[ ! -x "${INSTALL_DIR}/.venv/bin/python" ]]; then
     log_err "Virtuelle Umgebung konnte unter ${INSTALL_DIR}/.venv nicht erstellt werden."
