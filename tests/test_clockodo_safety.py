@@ -104,8 +104,10 @@ def test_03_config_atomic_permissions_and_injection_guard() -> None:
         cfg = Path(td) / "sub" / "clockodo.env"
         clockodo_api.ensure_config_template(cfg)
         assert clockodo_api.load_credentials(cfg) is None
-        assert stat.S_IMODE(os.stat(cfg).st_mode) == 0o600
-        assert stat.S_IMODE(os.stat(cfg.parent).st_mode) == 0o700
+        assert cfg.is_file() and cfg.parent.is_dir()
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(cfg).st_mode) == 0o600
+            assert stat.S_IMODE(os.stat(cfg.parent).st_mode) == 0o700
 
         # Zeilenumbruch-Injection muss abgelehnt werden
         try:
@@ -115,10 +117,11 @@ def test_03_config_atomic_permissions_and_injection_guard() -> None:
             pass
 
         clockodo_api.save_credentials("azubi@example.com", "secret_key_123", cfg)
-        assert stat.S_IMODE(os.stat(cfg).st_mode) == 0o600
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(cfg).st_mode) == 0o600
         loaded = clockodo_api.load_credentials(cfg)
         assert loaded == clockodo_api.ClockodoCredentials("azubi@example.com", "secret_key_123")
-    print("[PASS] 03. Atomares Schreiben (0700/0600), Injection-Schutz & Config-Laden bestanden")
+    print("[PASS] 03. Atomares Schreiben (0700/0600 unter POSIX), Injection-Schutz & Config-Laden bestanden")
 
 
 def test_04_fetch_week_reports_privacy_pagination_and_users() -> None:
@@ -491,10 +494,12 @@ def test_12_quality_upgrades_categories_meta_scrub_docx_and_style_history() -> N
         assert extracted.index("Thema Subnetting") < extracted.index("Langer nebensaechlicher Fliesstext")
         assert extracted.index("CIDR-Notation geuebt") < extracted.index("Langer nebensaechlicher Fliesstext")
 
-        # 6) Persoenliche Stil-Historie (0600, exclude_kw, Deduplizierung)
+        # 6) Persoenliche Stil-Historie (0600 unter POSIX, exclude_kw, Deduplizierung)
         hist = Path(td) / "style_history.jsonl"
         assert berichtsheft.save_style_history(38, ["- Grundeinrichtung eines Computers"], history_path=hist)
-        assert stat.S_IMODE(os.stat(hist).st_mode) == 0o600
+        assert hist.is_file()
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(hist).st_mode) == 0o600
         assert berichtsheft.save_style_history(39, ["- Outlook-Synchronisationsprobleme behoben"], history_path=hist)
         # Update derselben KW ueberschreibt alten Eintrag statt Duplikat
         assert berichtsheft.save_style_history(39, ["- Fehler bei Outlook-Synchronisation behoben"], history_path=hist)
