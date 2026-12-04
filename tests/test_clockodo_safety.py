@@ -331,11 +331,23 @@ def test_09_json_extraction_and_weighted_aggregation() -> None:
     )
     assert weighted[0] == "[180 min] Server-Migration"
     assert weighted[1] == "[60 min] Outlook-Support"
-    # Qwen3 Payload deaktiviert Thinking-Overhead & <think>-Bloecke werden sicher entfernt
+    # Qwen3 Payload deaktiviert Thinking-Overhead, begrenzt num_ctx & <think>-Bloecke werden sicher entfernt
     q3_payload = llm_writer._ollama_chat_payload("qwen3:8b", [{"role": "user", "content": "hi"}], 0.2, 512)
     assert q3_payload.get("think") is False
+    assert q3_payload["options"].get("num_ctx") == 4096
     g3_payload = llm_writer._ollama_chat_payload("gemma3:4b", [{"role": "user", "content": "hi"}], 0.2, 512)
     assert "think" not in g3_payload
+
+    # Ollama HTTP 500 OOM-Meldung wird lesbar inkl. Modell-Tipp durchgereicht
+    fake_oom = MagicMock()
+    fake_oom.status_code = 500
+    fake_oom.json.return_value = {"error": "model requires more system memory (5.9 GiB) than is available (4.1 GiB)"}
+    with patch("llm_writer.requests.post", return_value=fake_oom):
+        try:
+            llm_writer._ollama_chat_request("http://127.0.0.1:11434/api/chat", q3_payload, timeout=10)
+            raise AssertionError("OOM-Fehler haette RuntimeError werfen muessen")
+        except RuntimeError as exc:
+            assert "qwen3:4b" in str(exc) and "more system memory" in str(exc)
     assert llm_writer._clean_llm_output("<think>Geheimer Gedanke</think>\n- Einrichtung abgeschlossen") == [
         "- Einrichtung abgeschlossen"
     ]

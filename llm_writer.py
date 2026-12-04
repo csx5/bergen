@@ -30,7 +30,7 @@ def _resolve_ollama_url() -> str:
 
 
 OLLAMA_URL = _resolve_ollama_url()
-DEFAULT_MODEL = "qwen3:8b"
+DEFAULT_MODEL = os.environ.get("BERICHTSHEFT_MODEL", "").strip() or "qwen3:8b"
 
 
 def _resolve_agy_bin() -> str:
@@ -76,11 +76,13 @@ def _ollama_chat_payload(
     temperature: float,
     num_predict: int,
     top_p: float | None = None,
+    num_ctx: int = 4096,
 ) -> dict:
-    """Baut den Ollama-/api/chat-Payload (deaktiviert Thinking-Overhead bei Qwen3-Modellen)."""
+    """Baut den Ollama-/api/chat-Payload (deaktiviert Thinking-Overhead & begrenzt KV-Cache-RAM)."""
     options: dict[str, float | int] = {
         "temperature": temperature,
         "num_predict": num_predict,
+        "num_ctx": num_ctx,
     }
     if top_p is not None:
         options["top_p"] = top_p
@@ -94,6 +96,31 @@ def _ollama_chat_payload(
     if "qwen3" in model.lower() or "deepseek-r1" in model.lower():
         payload["think"] = False
     return payload
+
+
+def _ollama_chat_request(ollama_url: str, payload: dict, timeout: int) -> dict:
+    """Sendet einen Chat-Request an Ollama und gibt bei HTTP-Fehlern die echte Ollama-Meldung aus."""
+    resp = requests.post(ollama_url, json=payload, timeout=timeout)
+    if resp.status_code >= 400:
+        detail = ""
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                detail = str(body.get("error") or "").strip()
+        except Exception:
+            detail = resp.text.strip()[:300]
+        if not detail:
+            detail = resp.reason or f"HTTP {resp.status_code}"
+        low = detail.lower()
+        model_name = str(payload.get("model") or DEFAULT_MODEL)
+        if any(k in low for k in ("more system memory", "out of memory", "unable to allocate", "not enough memory")):
+            raise RuntimeError(
+                f"Ollama-Fehler (HTTP {resp.status_code}): {detail} | "
+                f"Tipp: Zu wenig freier RAM fuer '{model_name}'. "
+                "Nutze ein kleineres Modell: ollama pull qwen3:4b && berichtsheft --model qwen3:4b"
+            )
+        raise RuntimeError(f"Ollama-Fehler (HTTP {resp.status_code}): {detail}")
+    return resp.json()
 
 
 SYSTEM_PROMPT = """Du bist ein Assistent fuer einen IT-Auszubildenden (Fachbereich Technik) und schreibst die fertigen Stichpunkte fuer den IHK-Wochenbericht ("Betriebliche Taetigkeiten").
@@ -313,9 +340,8 @@ Eingabe:
         num_predict=1024,
         messages=[{"role": "user", "content": prompt}],
     )
-    resp = requests.post(ollama_url, json=payload, timeout=timeout)
-    resp.raise_for_status()
-    content = resp.json().get("message", {}).get("content", "")
+    data = _ollama_chat_request(ollama_url, payload, timeout=timeout)
+    content = data.get("message", {}).get("content", "")
     cleaned = _clean_llm_output(content, max_bullets=max_tasks, keep_meta_tag=True)
     if not cleaned:
         raise RuntimeError("Lokaler Ollama-Datenschutzfilter lieferte keine gueltigen Zeilen.")
@@ -365,9 +391,7 @@ def format_tasks_with_ollama(
         messages=messages,
     )
 
-    resp = requests.post(ollama_url, json=payload, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
+    data = _ollama_chat_request(ollama_url, payload, timeout=timeout)
     content = data.get("message", {}).get("content", "")
     return _clean_llm_output(content, max_bullets=max_bullets)
 
@@ -407,9 +431,8 @@ Gib NUR die bereinigte Liste als "- ..."-Zeilen zurueck (keine Erklaerungen, ech
         num_predict=600,
         messages=[{"role": "user", "content": prompt}],
     )
-    resp = requests.post(ollama_url, json=payload, timeout=timeout)
-    resp.raise_for_status()
-    content = resp.json().get("message", {}).get("content", "")
+    data = _ollama_chat_request(ollama_url, payload, timeout=timeout)
+    content = data.get("message", {}).get("content", "")
     cleaned = _clean_llm_output(content, max_bullets=len(bullets))
     return cleaned or list(bullets)
 
@@ -496,11 +519,11 @@ def summarize_school_with_ollama(
         model=model,
         temperature=0.2,
         num_predict=600,
+        num_ctx=6144,
         messages=[{"role": "user", "content": prompt}],
     )
-    resp = requests.post(ollama_url, json=payload, timeout=timeout)
-    resp.raise_for_status()
-    content = resp.json().get("message", {}).get("content", "")
+    data = _ollama_chat_request(ollama_url, payload, timeout=timeout)
+    content = data.get("message", {}).get("content", "")
     return _clean_llm_output(content, max_bullets=max_bullets, strip_subject_prefix=True)
 
 

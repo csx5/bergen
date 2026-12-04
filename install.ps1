@@ -391,7 +391,18 @@ if (-not $SkipOcr) {
     Write-Info "Tesseract-OCR uebersprungen (-SkipOcr)."
 }
 
-# 5. Ollama installieren + Modell laden
+# 5. Ollama installieren + Modell laden (RAM-angepasst fuer Office-PCs)
+if (-not $PSBoundParameters.ContainsKey("Model")) {
+    try {
+        $ramBytes = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+        $ramGb = [math]::Round($ramBytes / 1GB, 1)
+        if ($ramGb -lt 14) {
+            $Model = "qwen3:4b"
+            Write-Info "Erkannt: $ramGb GB RAM -> waehle speicherschonendes Modell '$Model' statt 'qwen3:8b'."
+        }
+    } catch {}
+}
+
 if (-not $SkipOllama) {
     if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
         if (Confirm-Action "Ollama (lokaler Datenschutz-Filter) fehlt. Jetzt installieren?") {
@@ -444,11 +455,13 @@ $CmdWrapper = Join-Path $BinDir "berichtsheft.cmd"
 $PsWrapper = Join-Path $BinDir "berichtsheft.ps1"
 
 $tessEnvCmd = if ($CustomTessdata) { "set `"TESSDATA_PREFIX=$CustomTessdata`"`r`n" } else { "" }
-$cmdContent = "@echo off`r`nsetlocal`r`nset `"PYTHONUTF8=1`"`r`n${tessEnvCmd}`"$VenvPython`" `"$MainPy`" %*`r`n"
+$modelEnvCmd = if ($Model -and ($Model -ne "qwen3:8b")) { "if not defined BERICHTSHEFT_MODEL set `"BERICHTSHEFT_MODEL=$Model`"`r`n" } else { "" }
+$cmdContent = "@echo off`r`nsetlocal`r`nset `"PYTHONUTF8=1`"`r`n${modelEnvCmd}${tessEnvCmd}`"$VenvPython`" `"$MainPy`" %*`r`n"
 Set-Content -Path $CmdWrapper -Value $cmdContent -Encoding Ascii
 
 $tessEnvPs = if ($CustomTessdata) { "`$env:TESSDATA_PREFIX = `"$CustomTessdata`"`r`n" } else { "" }
-$psContent = "`$env:PYTHONUTF8 = `"1`"`r`n${tessEnvPs}& `"$VenvPython`" `"$MainPy`" @args`r`nexit `$LASTEXITCODE`r`n"
+$modelEnvPs = if ($Model -and ($Model -ne "qwen3:8b")) { "if (-not `$env:BERICHTSHEFT_MODEL) { `$env:BERICHTSHEFT_MODEL = `"$Model`" }`r`n" } else { "" }
+$psContent = "`$env:PYTHONUTF8 = `"1`"`r`n${modelEnvPs}${tessEnvPs}& `"$VenvPython`" `"$MainPy`" @args`r`nexit `$LASTEXITCODE`r`n"
 Set-Content -Path $PsWrapper -Value $psContent -Encoding Ascii
 
 Write-Ok "Windows-Launcher erstellt: $CmdWrapper"
