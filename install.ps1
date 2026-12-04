@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = "",
-    [string]$Model = "qwen3:8b",
+    [string]$Model = "gemma3:4b",
     [switch]$SkipOllama,
     [switch]$SkipOcr,
     [switch]$DesktopShortcut,
@@ -33,7 +33,7 @@ Verwendung:
 
 Optionen:
   -InstallDir <pfad>   Installationsverzeichnis (Standard: lokales Repo oder %LOCALAPPDATA%\berichtsheft)
-  -Model <name>        Lokales Ollama-Modell (Standard: qwen3:8b)
+  -Model <name>        Lokales Ollama-Modell (Standard unter Windows: gemma3:4b, ab 24 GB RAM optional qwen3:8b)
   -SkipOllama          Ollama-Installation und Modell-Download ueberspringen
   -SkipOcr             Tesseract-OCR (fuer Screenshot-Fallback) ueberspringen
   -DesktopShortcut     Zusaetzlich eine Desktop-Verknuepfung anlegen
@@ -391,15 +391,12 @@ if (-not $SkipOcr) {
     Write-Info "Tesseract-OCR uebersprungen (-SkipOcr)."
 }
 
-# 5. Ollama installieren + Modell laden (RAM-angepasst fuer Office-PCs)
+# 5. Ollama installieren + Modell laden (gemma3:4b als stabiler, schneller Windows-Standard ohne Thinking-Overhead)
 if (-not $PSBoundParameters.ContainsKey("Model")) {
     try {
         $ramBytes = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
         $ramGb = [math]::Round($ramBytes / 1GB, 1)
-        if ($ramGb -lt 14) {
-            $Model = "qwen3:4b"
-            Write-Info "Erkannt: $ramGb GB RAM -> waehle speicherschonendes Modell '$Model' statt 'qwen3:8b'."
-        }
+        Write-Info "Erkannt: $ramGb GB RAM -> nutze schnelles, stabiles Modell '$Model' (ohne Thinking-Overhead)."
     } catch {}
 }
 

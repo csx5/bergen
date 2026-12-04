@@ -1,6 +1,6 @@
 [project]
 name = "berichtsheft"
-version = "1.0.5"
+version = "1.0.6"
 description = "Lokaler Clockodo (Read-Only API / Screenshots) + Google Drive zu IHK-Berichtsheft-PDF Generator"
 requires-python = ">=3.11,<3.15"
 dependencies = [

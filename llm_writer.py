@@ -85,9 +85,10 @@ MAX_SCHOOL_CONTEXT_CHARS_AGY = 24000
 
 ALLOWED_IT_TERMS_HINT = (
     "Windows, Linux, Outlook, Microsoft, OneDrive, M365, Teams, SharePoint, Exchange, "
-    "Intune, Entra, Active Directory, AD, GPO, NAS, VPN, VLAN, DNS, DHCP, RDP, BIOS, UEFI, "
-    "BitLocker, Proxmox, Hyper-V, VMware, ESXi, Veeam, Sophos, Fortinet, Cisco, Ubiquiti, "
-    "UniFi, DATEV, Starface, Avira, McAfee, AnyDesk, TeamViewer, Nextcloud, Kyocera, HP, "
+    "Intune, Entra, Active Directory, AD, GPO, NAS, Synology, QNAP, VPN, VLAN, DNS, DHCP, "
+    "RDP, BIOS, UEFI, BitLocker, Proxmox, Hyper-V, VMware, ESXi, Veeam, Acronis, Sophos, "
+    "Fortinet, FortiGate, WatchGuard, Cisco, Ubiquiti, UniFi, MikroTik, DATEV, Starface, "
+    "3CX, Avira, McAfee, AnyDesk, TeamViewer, Nextcloud, Kyocera, Brother, Canon, HP, "
     "Dell, Lenovo, Terra, Processing, Python, PowerShell, SQL, Docker, Git"
 )
 
@@ -119,6 +120,13 @@ def _ollama_chat_payload(
     }
     if "qwen3" in model.lower() or "deepseek-r1" in model.lower():
         payload["think"] = False
+        # Zusaetzliches /no_think fuer kleinere Qwen3-Varianten (z. B. qwen3:4b),
+        # die sonst trotz think=false englischen Denktext ausgeben koennen.
+        if "qwen3" in model.lower() and messages:
+            msgs_copy = [dict(m) for m in messages]
+            if msgs_copy[-1].get("role") == "user" and "/no_think" not in msgs_copy[-1].get("content", ""):
+                msgs_copy[-1]["content"] = msgs_copy[-1]["content"].rstrip() + "\n/no_think"
+            payload["messages"] = msgs_copy
     return payload
 
 
@@ -169,7 +177,7 @@ def _ollama_chat_request(ollama_url: str, payload: dict, timeout: int) -> dict:
             raise RuntimeError(
                 f"Ollama-Fehler (HTTP {resp.status_code}): {detail} | "
                 f"Tipp: Zu wenig freier RAM fuer '{model_name}'. "
-                "Nutze ein kleineres Modell: ollama pull qwen3:4b && berichtsheft --model qwen3:4b"
+                "Nutze ein kleineres Modell ohne Thinking-Overhead: ollama pull gemma3:4b && berichtsheft --model gemma3:4b"
             )
         raise RuntimeError(f"Ollama-Fehler (HTTP {resp.status_code}): {detail}")
     return resp.json()
@@ -291,6 +299,32 @@ def build_user_prompt(
     )
 
 
+_COT_LEAK_RE = re.compile(
+    r"^(?:"
+    r"okay,\s+let\s+me|let\s+me\s+(?:tackle|check|think|look|analyze|review)|"
+    r"wait[,:\s]|the\s+user\s+(?:wants|wrote|explicitly|asks)|"
+    r"according\s+to\s+(?:the\s+)?(?:allowed|rules)|"
+    r"this\s+is\s+a\s+meta-comment|"
+    r"therefore,\s+we\s+need\s+to|"
+    r"step\s+\d+[:.)]\s"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_meta_cot_line(line: str) -> bool:
+    """Erkennt durchgerutschten englischen Chain-of-Thought-Text kleiner Thinking-Modelle."""
+    stripped = line.lstrip("\"'`-*• ").strip()
+    if _COT_LEAK_RE.search(stripped):
+        return True
+    low = stripped.lower()
+    if len(stripped) > 150 and any(
+        tok in low for tok in ("the user wants", "allowed list", "meta-comment", "let me check", "the rule says")
+    ):
+        return True
+    return False
+
+
 def _clean_llm_output(
     text: str,
     max_bullets: int = 10,
@@ -298,6 +332,8 @@ def _clean_llm_output(
     keep_meta_tag: bool = False,
 ) -> list[str]:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    # Falls ein Denkblock wegen Token-Limit nie mit </think> geschlossen wurde:
+    text = re.sub(r"<think>.*$", "", text, flags=re.DOTALL | re.IGNORECASE)
     bullets: list[str] = []
     seen: set[str] = set()
     for raw_line in text.splitlines():
@@ -311,6 +347,8 @@ def _clean_llm_output(
         else:
             if line.endswith(":") or (len(bullets) == 0 and "stichpunkt" in line.lower()):
                 continue
+        if _is_meta_cot_line(line):
+            continue
         if strip_subject_prefix:
             line = re.sub(
                 r"^(?:IT[- ]?Fachunterricht|Fachunterricht|Berufsschule|BWL|Programmieren|Netzwerktechnik)\s*:\s*",

@@ -347,7 +347,7 @@ def test_09_json_extraction_and_weighted_aggregation() -> None:
             llm_writer._ollama_chat_request("http://127.0.0.1:11434/api/chat", q3_payload, timeout=10)
             raise AssertionError("OOM-Fehler haette RuntimeError werfen muessen")
         except RuntimeError as exc:
-            assert "qwen3:4b" in str(exc) and "more system memory" in str(exc)
+            assert "gemma3:4b" in str(exc) and "more system memory" in str(exc)
 
     # Ollama CUDA/PTX-Treiberfehler wechselt automatisch auf CPU-Modus (num_gpu=0)
     fake_cuda = MagicMock()
@@ -373,6 +373,12 @@ def test_09_json_extraction_and_weighted_aggregation() -> None:
     assert llm_writer._clean_llm_output("<think>Geheimer Gedanke</think>\n- Einrichtung abgeschlossen") == [
         "- Einrichtung abgeschlossen"
     ]
+    assert llm_writer._clean_llm_output(
+        "- Okay, let me tackle this step by step...\n"
+        "- Wait, is Synology in the allowed list?\n"
+        "- Synology NAS eingerichtet\n"
+        "<think>Abgeschnittener Gedanke ohne Schlusstag"
+    ) == ["- Synology NAS eingerichtet"]
     assert llm_writer._clean_llm_output(
         "- IT-Fachunterricht: Subnetting geübt\n- Programmieren: Schleifen in Python",
         strip_subject_prefix=True,
