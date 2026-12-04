@@ -5,6 +5,7 @@ __pycache__/
 output/
 screenshots/
 training/
+tessdata/
 *.env
 *.pdf
 templates/*.pdf

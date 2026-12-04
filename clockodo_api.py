@@ -32,7 +32,16 @@ import requests
 from clockodo_ocr import DayReport, TimeEntry, _clean_orphaned_prepositions, _sanitize_task_text
 
 
-CONFIG_DIR = Path.home() / ".config" / "berichtsheft"
+def _default_config_dir() -> Path:
+    """Gibt das benutzerspezifische Konfigurationsverzeichnis zurueck (Linux/macOS & Windows)."""
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "berichtsheft"
+    return Path.home() / ".config" / "berichtsheft"
+
+
+CONFIG_DIR = _default_config_dir()
 CONFIG_FILE = CONFIG_DIR / "clockodo.env"
 
 CLOCKODO_BASE_URL = "https://my.clockodo.com"
@@ -305,6 +314,29 @@ def _parse_utc_to_local(ts_str: str) -> Optional[dt.datetime]:
         return parsed.astimezone(LOCAL_TZ)
     except ValueError:
         return None
+
+
+# Erlaubte neutrale Leistungskategorien (rein generisch, niemals rohe Abteilungs-/Kundennamen)
+NEUTRAL_CATEGORY_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("wartung", "Wartung"),
+    ("support", "Support"),
+    ("einrichtung", "Einrichtung"),
+    ("installation", "Einrichtung"),
+    ("projekt", "Projekt"),
+    ("netzwerk", "Netzwerk"),
+    ("beratung", "Beratung"),
+    ("schulung", "Schulung"),
+    ("dokumentation", "Dokumentation"),
+)
+
+
+def _extract_neutral_category(service_name: str) -> str:
+    """Mappt services_name auf ein harmloses Standard-Kategorie-Tag (nie rohen Text uebernehmen)."""
+    low = str(service_name or "").lower()
+    for needle, label in NEUTRAL_CATEGORY_KEYWORDS:
+        if needle in low:
+            return label
+    return ""
 
 
 def _is_internal_entry(entry: dict) -> bool:
@@ -606,6 +638,7 @@ def fetch_week_reports(
                 minutes=mins,
                 duration_str=f"{mins // 60}:{mins % 60:02d} h",
                 time_range=time_range,
+                category=_extract_neutral_category(str(entry.get("services_name") or "")),
             )
         )
 

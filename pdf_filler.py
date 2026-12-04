@@ -116,6 +116,26 @@ def check_box_overflows(field_values: dict[str, str]) -> list[str]:
     return warnings
 
 
+def read_betrieb_bullets_from_pdf(path: str | Path) -> list[str]:
+    """Liest die ausgefuellten 'Betriebliche Taetigkeiten'-Zeilen aus einem vorhandenen PDF."""
+    p = Path(path)
+    if not p.is_file():
+        return []
+    try:
+        with pymupdf.open(str(p)) as doc:
+            if len(doc) == 0:
+                return []
+            for w in doc[0].widgets():
+                if w.field_name == "Betriebliche Tätigkeiten":
+                    raw = str(w.field_value or "").strip()
+                    if not raw:
+                        return []
+                    return [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    except Exception:
+        return []
+    return []
+
+
 def inspect_existing_pdf(path: str | Path) -> dict:
     """
     Prueft, ob eine bestehende PDF-Datei bereits ausgefuellt oder unterschrieben ist

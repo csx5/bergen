@@ -336,6 +336,10 @@ def test_09_json_extraction_and_weighted_aggregation() -> None:
     assert llm_writer._clean_llm_output("<think>Geheimer Gedanke</think>\n- Einrichtung abgeschlossen") == [
         "- Einrichtung abgeschlossen"
     ]
+    assert llm_writer._clean_llm_output(
+        "- IT-Fachunterricht: Subnetting geübt\n- Programmieren: Schleifen in Python",
+        strip_subject_prefix=True,
+    ) == ["- Subnetting geübt", "- Schleifen in Python"]
     print("[PASS] 09. Robustes JSON-Parsing, Dauer-Gewichtung & Qwen3 No-Think-Handling bestanden")
 
 
@@ -426,7 +430,119 @@ def test_11_fail_closed_privacy_and_overwrite_protection() -> None:
             {"Betriebliche Tätigkeiten": "\n".join(f"- Zeile {i} mit etwas Text" for i in range(15))}
         )
         assert len(overflow_warns) == 1
-    print("[PASS] 11. Fail-Closed Non-TTY, PDF-Roundtrip, WinAnsi, Ueberlauf- & Ueberschreibschutz bestanden")
+
+        # Vorwochen-PDF-Leser extrahiert betriebliche Stichpunkte sauber
+        prev_bullets = pdf_filler.read_betrieb_bullets_from_pdf(out_pdf)
+        assert len(prev_bullets) == 2
+        assert prev_bullets[1] == "- Grundeinrichtung eines Computers"
+    print("[PASS] 11. Fail-Closed Non-TTY, PDF-Roundtrip, WinAnsi, Ueberlauf-, Vorwochen- & Ueberschreibschutz bestanden")
+
+
+def test_12_quality_upgrades_categories_meta_scrub_docx_and_style_history() -> None:
+    # 1) Neutrale Leistungs-Kategorien (Allowlist): bekannte Kategorien erkennen, fremde/Kundennamen ignorieren
+    assert clockodo_api._extract_neutral_category("Support (Techniker in Ausbildung)") == "Support"
+    assert clockodo_api._extract_neutral_category("Serverwartung & Patchmanagement") == "Wartung"
+    assert clockodo_api._extract_neutral_category("Einrichtung Arbeitsplatz") == "Einrichtung"
+    assert clockodo_api._extract_neutral_category("Musterfirma Sonderleistung XYZ") == ""
+
+    # 2) 4-Tupel-Aggregation mit Mehrtaegigkeit & Kategorie
+    weighted = llm_writer.aggregate_weighted_tasks(
+        [
+            ("Neuer PC Grundeinrichtung", 90, "2026-09-14", "Einrichtung"),
+            ("Neuer PC Grundeinrichtung", 90, "2026-09-15", "Einrichtung"),
+            ("Backups pruefen", 45, "2026-09-16", "Wartung"),
+        ]
+    )
+    assert weighted[0] == "[180 min | 2 Tage | Einrichtung] Neuer PC Grundeinrichtung"
+    assert weighted[1] == "[45 min | Wartung] Backups pruefen"
+
+    # 3) _safety_scrub_bullets(preserve_meta_tag=True) behaelt [min | Tage | Kat] und loescht Kundennamen
+    bl = clockodo_api.build_customer_blocklist(["Alpha GmbH"])
+    scrubbed = berichtsheft._safety_scrub_bullets(
+        ["- [120 min | 2 Tage | Support] Austausch Mini-PCs bei Alpha GmbH"],
+        bl,
+        preserve_meta_tag=True,
+    )
+    assert scrubbed == ["- [120 min | 2 Tage | Support] Austausch Mini-PCs"], f"Unerwartet: {scrubbed}"
+
+    # 4) _clean_llm_output(keep_meta_tag=True vs False)
+    assert llm_writer._clean_llm_output(
+        "- [60 min | Wartung] Serverwartung", keep_meta_tag=True
+    ) == ["- [60 min | Wartung] Serverwartung"]
+    assert llm_writer._clean_llm_output(
+        "- [60 min | Wartung] Serverwartung", keep_meta_tag=False
+    ) == ["- Serverwartung"]
+
+    # 5) DOCX-Priorisierung: Ueberschriften und fette Begriffe erscheinen vor Fliesstext
+    with tempfile.TemporaryDirectory() as td:
+        docx_path = Path(td) / "unterricht.docx"
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+            '<w:p><w:r><w:t>Langer nebensaechlicher Fliesstext am Anfang.</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Thema Subnetting</w:t></w:r></w:p>'
+            '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>CIDR-Notation geuebt</w:t></w:r></w:p>'
+            "</w:body></w:document>"
+        )
+        with zipfile.ZipFile(docx_path, "w") as zf:
+            zf.writestr("word/document.xml", xml)
+        extracted = school_loader._read_docx_text(docx_path)
+        assert "[Kernpunkte / Ueberschriften]" in extracted
+        assert extracted.index("Thema Subnetting") < extracted.index("Langer nebensaechlicher Fliesstext")
+        assert extracted.index("CIDR-Notation geuebt") < extracted.index("Langer nebensaechlicher Fliesstext")
+
+        # 6) Persoenliche Stil-Historie (0600, exclude_kw, Deduplizierung)
+        hist = Path(td) / "style_history.jsonl"
+        assert berichtsheft.save_style_history(38, ["- Grundeinrichtung eines Computers"], history_path=hist)
+        assert stat.S_IMODE(os.stat(hist).st_mode) == 0o600
+        assert berichtsheft.save_style_history(39, ["- Outlook-Synchronisationsprobleme behoben"], history_path=hist)
+        # Update derselben KW ueberschreibt alten Eintrag statt Duplikat
+        assert berichtsheft.save_style_history(39, ["- Fehler bei Outlook-Synchronisation behoben"], history_path=hist)
+        ex_for_40 = berichtsheft.load_style_examples(exclude_kw=40, max_weeks=2, history_path=hist)
+        assert ex_for_40 == [
+            ["- Grundeinrichtung eines Computers"],
+            ["- Fehler bei Outlook-Synchronisation behoben"],
+        ]
+        ex_for_39 = berichtsheft.load_style_examples(exclude_kw=39, max_weeks=2, history_path=hist)
+        assert ex_for_39 == [["- Grundeinrichtung eines Computers"]]
+    print("[PASS] 12. Kategorien, 4-Tupel-Gewichtung, Meta-Tag-Scrub, DOCX-Prioritaet & Stil-Historie (0600) bestanden")
+
+
+def test_13_cross_platform_windows_support() -> None:
+    # 1) Windows-Konfigurationspfad nutzt APPDATA, Linux nutzt ~/.config
+    with patch.object(clockodo_api.sys, "platform", "win32"), patch.dict(
+        os.environ, {"APPDATA": "/fake/appdata"}, clear=False
+    ):
+        assert clockodo_api._default_config_dir() == Path("/fake/appdata") / "berichtsheft"
+    with patch.object(clockodo_api.sys, "platform", "linux"):
+        assert clockodo_api._default_config_dir() == Path.home() / ".config" / "berichtsheft"
+
+    # 2) Standard-Editor: notepad.exe unter Windows, nano unter Linux
+    with patch.object(berichtsheft.sys, "platform", "win32"), patch.dict(os.environ, {"EDITOR": ""}, clear=False):
+        assert berichtsheft._default_editor_cmd() == ["notepad.exe"]
+    with patch.object(berichtsheft.sys, "platform", "linux"), patch.dict(os.environ, {"EDITOR": ""}, clear=False):
+        assert berichtsheft._default_editor_cmd() == ["nano"]
+
+    # 3) OLLAMA_HOST Normalisierung (mit und ohne Schema)
+    with patch.dict(os.environ, {"OLLAMA_HOST": "127.0.0.1:11434"}, clear=False):
+        assert llm_writer._resolve_ollama_url() == "http://127.0.0.1:11434/api/chat"
+    with patch.dict(os.environ, {"OLLAMA_HOST": "http://localhost:11434/"}, clear=False):
+        assert llm_writer._resolve_ollama_url() == "http://localhost:11434/api/chat"
+
+    # 4) Umgebungsvariablen-Overrides fuer Schul- und Ausgabeordner
+    with tempfile.TemporaryDirectory() as td:
+        with patch.dict(os.environ, {"BERICHTSHEFT_SCHOOL_DIR": td}, clear=False):
+            assert school_loader.detect_default_school_dir() == Path(td)
+        with patch.dict(os.environ, {"BERICHTSHEFT_OUTPUT_DIR": td}, clear=False):
+            assert berichtsheft.default_output_dir() == Path(td)
+
+    # 5) Installer-Dateien vorhanden & rein ASCII-kompatibel fuer Windows PowerShell 5.1
+    ps1_text = (PROJECT_DIR / "install.ps1").read_text(encoding="utf-8")
+    sh_text = (PROJECT_DIR / "install.sh").read_text(encoding="utf-8")
+    assert ps1_text.isascii(), "install.ps1 sollte fuer PowerShell 5.1 rein ASCII bleiben"
+    assert "tzdata" in (PROJECT_DIR / "pyproject.toml").read_text(encoding="utf-8")
+    assert "berichtsheft" in sh_text and "berichtsheft.cmd" in ps1_text
+    print("[PASS] 13. Plattformuebergreifende Windows-Integration (APPDATA, Editor, Env, tzdata, Installer) bestanden")
 
 
 if __name__ == "__main__":
@@ -441,4 +557,6 @@ if __name__ == "__main__":
     test_09_json_extraction_and_weighted_aggregation()
     test_10_week_resolver_batch_parser_and_40h_norm()
     test_11_fail_closed_privacy_and_overwrite_protection()
-    print("\nALLE 11 UMFASSENDEN SICHERHEITS- UND FUNKTIONSTESTS BESTANDEN.")
+    test_12_quality_upgrades_categories_meta_scrub_docx_and_style_history()
+    test_13_cross_platform_windows_support()
+    print("\nALLE 13 UMFASSENDEN SICHERHEITS- UND FUNKTIONSTESTS BESTANDEN.")

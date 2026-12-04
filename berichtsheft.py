@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 CLI-Tool: Clockodo (rein lesende API oder Screenshots) + Google Drive Berufsschule ->
-lokaler Datenschutz-Filter (gemma3:4b) -> optionaler Feinschliff ueber agy (Gemini 4 Hydrogen) -> IHK-PDF.
+lokaler 1-Pass-Datenschutz-Filter (qwen3:8b) -> Gruppierung & Feinschliff ueber agy
+(Gemini 4 Hydrogen) -> IHK-PDF.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -42,6 +44,7 @@ from llm_writer import (
     SYSTEM_PROMPT,
     aggregate_weighted_tasks,
     anonymize_bullets_with_ollama,
+    anonymize_tasks_with_ollama,
     build_user_prompt,
     format_tasks_with_ollama,
     polish_with_agy,
@@ -53,6 +56,7 @@ from pdf_filler import (
     format_decimal_hours,
     inspect_existing_pdf,
     minutes_to_decimal_str,
+    read_betrieb_bullets_from_pdf,
     week_info_from_dates,
 )
 from school_loader import (
@@ -64,17 +68,59 @@ from school_loader import (
 )
 
 PROJECT_DIR = Path(__file__).resolve().parent
-GDRIVE_OUTPUT_DIR = Path.home() / "GoogleDrive" / "Ausbildung" / "Berichtsheft"
+GDRIVE_OUTPUT_DIR = DEFAULT_SCHOOL_DIR / "Berichtsheft"
 LOCAL_FALLBACK_OUTPUT_DIR = PROJECT_DIR / "output"
 TRAINING_DATASET = PROJECT_DIR / "training" / "dataset.jsonl"
+STYLE_HISTORY_FILE = PROJECT_DIR / "training" / "style_history.jsonl"
 CAELESTIA_SCREENSHOTS_DIR = Path.home() / ".cache" / "caelestia" / "screenshots"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
 def default_output_dir() -> Path:
+    env_out = os.environ.get("BERICHTSHEFT_OUTPUT_DIR", "").strip()
+    if env_out:
+        return Path(env_out).expanduser()
     if GDRIVE_OUTPUT_DIR.is_dir():
         return GDRIVE_OUTPUT_DIR
     return LOCAL_FALLBACK_OUTPUT_DIR
+
+
+def default_screenshots_dir() -> Path:
+    """Gibt den Standard-Screenshot-Ordner fuer Linux (Caelestia) bzw. Windows zurueck."""
+    if sys.platform == "win32":
+        home = Path.home()
+        for cand in (
+            home / "Pictures" / "Screenshots",
+            home / "OneDrive" / "Pictures" / "Screenshots",
+            home / "Bilder" / "Bildschirmfotos",
+            home / "OneDrive" / "Bilder" / "Bildschirmfotos",
+        ):
+            if cand.is_dir():
+                return cand
+        return home / "Pictures" / "Screenshots"
+    return CAELESTIA_SCREENSHOTS_DIR
+
+
+def _default_editor_cmd() -> list[str]:
+    """Ermittelt den bevorzugten Texteditor plattformuebergreifend."""
+    env_editor = os.environ.get("EDITOR", "").strip()
+    if env_editor:
+        return shlex.split(env_editor, posix=(os.name != "nt"))
+    if sys.platform == "win32":
+        return ["notepad.exe"]
+    return ["nano"]
+
+
+def _configure_console_utf8() -> None:
+    """Sichert saubere UTF-8-Ausgabe fuer deutsche Umlaute in Windows-Terminals."""
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
 
 
 def _is_image_file(p: Path) -> bool:
@@ -96,13 +142,14 @@ def _is_image_file(p: Path) -> bool:
 
 def auto_detect_latest_clockodo_week(max_scan: int = 15) -> list[Path]:
     """
-    Sucht ab den neuesten Dateien in ~/.cache/caelestia/screenshots automatisch
+    Sucht ab den neuesten Dateien im Standard-Screenshot-Ordner automatisch
     alle Clockodo-Screenshots der zuletzt fotografierten Kalenderwoche zusammen.
     """
-    if not CAELESTIA_SCREENSHOTS_DIR.is_dir():
+    shots_dir = default_screenshots_dir()
+    if not shots_dir.is_dir():
         return []
 
-    candidates = [p for p in CAELESTIA_SCREENSHOTS_DIR.iterdir() if _is_image_file(p)]
+    candidates = [p for p in shots_dir.iterdir() if _is_image_file(p)]
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
     target_week: tuple[int, int] | None = None
@@ -144,13 +191,14 @@ def collect_screenshots(paths: list[str], last_n: int = 0) -> list[Path]:
         last_n = int(paths[0])
         paths = []
 
+    shots_dir = default_screenshots_dir()
     if last_n > 0:
-        if CAELESTIA_SCREENSHOTS_DIR.is_dir():
-            candidates = [p for p in CAELESTIA_SCREENSHOTS_DIR.iterdir() if _is_image_file(p)]
+        if shots_dir.is_dir():
+            candidates = [p for p in shots_dir.iterdir() if _is_image_file(p)]
             candidates.sort(key=lambda p: p.stat().st_mtime)
             files.extend(candidates[-last_n:])
         else:
-            print(f"Warnung: Caelestia-Ordner nicht gefunden: {CAELESTIA_SCREENSHOTS_DIR}", file=sys.stderr)
+            print(f"Warnung: Screenshot-Ordner nicht gefunden: {shots_dir}", file=sys.stderr)
 
     for raw in paths:
         p = Path(raw).expanduser()
@@ -164,7 +212,7 @@ def collect_screenshots(paths: list[str], last_n: int = 0) -> list[Path]:
             print(f"Warnung: Pfad nicht gefunden: {p}", file=sys.stderr)
 
     if not files and not paths and last_n <= 0:
-        print(f"[Auto] Suche neueste Clockodo-Woche in {CAELESTIA_SCREENSHOTS_DIR}...")
+        print(f"[Auto] Suche neueste Clockodo-Woche in {shots_dir}...")
         files = auto_detect_latest_clockodo_week()
 
     return files
@@ -296,8 +344,102 @@ def append_training_example(
     return True
 
 
+def load_style_examples(
+    exclude_kw: int | None = None,
+    max_weeks: int = 2,
+    history_path: Path = STYLE_HISTORY_FILE,
+) -> list[list[str]]:
+    """Laedt die letzten fertigen, anonymisierten Wochen aus der persoenlichen Stil-Historie."""
+    if not history_path.is_file():
+        return []
+    examples: list[list[str]] = []
+    try:
+        for line in history_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            rec_kw = obj.get("kw")
+            if exclude_kw is not None and rec_kw == exclude_kw:
+                continue
+            bullets = obj.get("bullets")
+            if isinstance(bullets, list):
+                cleaned = [str(b).strip() for b in bullets if str(b).strip()]
+                if cleaned:
+                    examples.append(cleaned)
+    except Exception:
+        return []
+    return examples[-max_weeks:]
+
+
+def save_style_history(
+    kw: int | None,
+    bullets: list[str],
+    history_path: Path = STYLE_HISTORY_FILE,
+    max_entries: int = 20,
+) -> bool:
+    """
+    Speichert finalisierte, anonymisierte Wochen-Stichpunkte (chmod 600, atomar) als
+    persoenliche Stil-Referenz fuer kuenftige Wochen.
+    """
+    norm_bullets = [
+        b if b.startswith("- ") else f"- {b.lstrip('-*• ').strip()}"
+        for b in (ln.strip() for ln in bullets)
+        if b
+    ]
+    if not norm_bullets:
+        return False
+
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    records: list[dict] = []
+    if history_path.is_file():
+        for line in history_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict) and isinstance(obj.get("bullets"), list):
+                    records.append(obj)
+            except Exception:
+                continue
+
+    if kw is not None:
+        records = [r for r in records if r.get("kw") != kw]
+    records = [r for r in records if r.get("bullets") != norm_bullets]
+    records.append({"kw": kw, "bullets": norm_bullets})
+    records = records[-max_entries:]
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".style_history_", suffix=".tmp", dir=str(history_path.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        os.replace(tmp_name, history_path)
+        os.chmod(history_path, stat.S_IRUSR | stat.S_IWUSR)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def load_previous_week_bullets(out_dir: Path, kw: int | None) -> list[str]:
+    """Liest die betrieblichen Stichpunkte der Vorwoche (KW - 1) fuer sprachliche Abwechslung."""
+    if kw is None or kw <= 1:
+        return []
+    prev_pdf = out_dir / f"Berichtsheft_kw{kw - 1:02d}.pdf"
+    if not prev_pdf.is_file():
+        return []
+    try:
+        return read_betrieb_bullets_from_pdf(prev_pdf)
+    except Exception:
+        return []
+
+
 def _edit_bullets_in_editor(bullets: list[str]) -> list[str]:
-    editor_cmd = shlex.split(os.environ.get("EDITOR") or "nano")
+    editor_cmd = _default_editor_cmd()
     with tempfile.NamedTemporaryFile("w+", suffix=".txt", encoding="utf-8", delete=False) as tmp:
         tmp_path = Path(tmp.name)
         tmp.write("# Pruefe und bereinige die Zeilen vor dem Senden an agy (Zeilen mit # werden ignoriert)\n")
@@ -317,6 +459,144 @@ def _edit_bullets_in_editor(bullets: list[str]) -> list[str]:
         tmp_path.unlink(missing_ok=True)
 
 
+def _edit_final_in_editor(
+    bullets: list[str],
+    school_bullets: list[str],
+    editable_school: bool = True,
+) -> tuple[list[str], list[str]]:
+    editor_cmd = _default_editor_cmd()
+    with tempfile.NamedTemporaryFile("w+", suffix=".txt", encoding="utf-8", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write("# === BETRIEB ===\n")
+        tmp.write("\n".join(bullets) + "\n")
+        if editable_school:
+            tmp.write("\n# === BERUFSSCHULE ===\n")
+            if school_bullets:
+                tmp.write("\n".join(school_bullets) + "\n")
+    try:
+        subprocess.run([*editor_cmd, str(tmp_path)], check=False)
+        new_betr: list[str] = []
+        new_sch: list[str] = []
+        section = "betrieb"
+        for ln in tmp_path.read_text(encoding="utf-8").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("#"):
+                if "BERUFSSCHULE" in s.upper():
+                    section = "schule"
+                elif "BETRIEB" in s.upper():
+                    section = "betrieb"
+                continue
+            if not s.startswith("- "):
+                s = f"- {s.lstrip('-*• ').strip()}"
+            if section == "schule" and editable_school:
+                new_sch.append(s)
+            else:
+                new_betr.append(s)
+        return (new_betr or bullets), (new_sch if editable_school else school_bullets)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _review_final_bullets(
+    bullets: list[str],
+    school_bullets: list[str],
+    editable_school: bool = True,
+) -> tuple[bool, list[str], list[str]]:
+    """
+    Schneller interaktiver Zeilen-Check vor dem PDF-Export (nur im Einzelmodus mit TTY):
+    Enter speichert sofort, eine Nummer (z. B. 3 oder S2) aendert/loescht gezielt eine Zeile.
+    """
+    cur_betr = list(bullets)
+    cur_sch = list(school_bullets)
+
+    def _print_preview() -> None:
+        print("\n=== Entwurf vor PDF-Export ===")
+        print("Betriebliche Taetigkeiten:")
+        for idx, line in enumerate(cur_betr, 1):
+            len_note = f"  [Hinweis: {len(line)} Zeichen]" if len(line) > 74 else ""
+            print(f"  {idx:2d}. {line}{len_note}")
+        if editable_school and cur_sch:
+            print("Berufsschule:")
+            for idx, line in enumerate(cur_sch, 1):
+                len_note = f"  [Hinweis: {len(line)} Zeichen]" if len(line) > 74 else ""
+                print(f"  S{idx}. {line}{len_note}")
+
+    _print_preview()
+    while True:
+        try:
+            ans = input(
+                "\nSpeichern? [Enter=OK / Nr. (z. B. 3, S2)=Aendern / +=Neu / e=Editor / q=Abbrechen]: "
+            ).strip()
+        except EOFError:
+            return True, cur_betr, cur_sch
+
+        low = ans.lower()
+        if low in {"", "j", "ja", "y", "yes", "ok"}:
+            return True, cur_betr, cur_sch
+        if low in {"q", "quit", "a", "abbrechen"}:
+            return False, cur_betr, cur_sch
+        if low in {"e", "edit", "editor"}:
+            cur_betr, cur_sch = _edit_final_in_editor(cur_betr, cur_sch, editable_school=editable_school)
+            _print_preview()
+            continue
+        if low == "+":
+            try:
+                new_ln = input("Neue Betriebs-Zeile: ").strip()
+            except EOFError:
+                continue
+            if new_ln:
+                if not new_ln.startswith("- "):
+                    new_ln = f"- {new_ln.lstrip('-*• ').strip()}"
+                cur_betr.append(new_ln)
+                _print_preview()
+            continue
+        if low == "s+" and editable_school:
+            try:
+                new_ln = input("Neue Berufsschul-Zeile: ").strip()
+            except EOFError:
+                continue
+            if new_ln:
+                if not new_ln.startswith("- "):
+                    new_ln = f"- {new_ln.lstrip('-*• ').strip()}"
+                cur_sch.append(new_ln)
+                _print_preview()
+            continue
+        if low.isdigit():
+            idx = int(low) - 1
+            if 0 <= idx < len(cur_betr):
+                print(f"Aktuell [{idx + 1}]: {cur_betr[idx]}")
+                try:
+                    repl = input("Neu (Enter=behalten, '-'=loeschen): ").strip()
+                except EOFError:
+                    continue
+                if repl == "-":
+                    if len(cur_betr) > 1:
+                        cur_betr.pop(idx)
+                    else:
+                        print("Mindestens eine Zeile muss erhalten bleiben.")
+                elif repl:
+                    cur_betr[idx] = repl if repl.startswith("- ") else f"- {repl.lstrip('-*• ').strip()}"
+                _print_preview()
+                continue
+        if editable_school and low.startswith("s") and low[1:].isdigit():
+            idx = int(low[1:]) - 1
+            if 0 <= idx < len(cur_sch):
+                print(f"Aktuell [S{idx + 1}]: {cur_sch[idx]}")
+                try:
+                    repl = input("Neu (Enter=behalten, '-'=loeschen): ").strip()
+                except EOFError:
+                    continue
+                if repl == "-":
+                    cur_sch.pop(idx)
+                elif repl:
+                    cur_sch[idx] = repl if repl.startswith("- ") else f"- {repl.lstrip('-*• ').strip()}"
+                _print_preview()
+                continue
+        print("Ungueltige Eingabe. Enter=Speichern, Nummer (z. B. 2 oder S1), +, e oder q.")
+
+
 def _confirm_before_agy(
     draft_bullets: list[str],
     school_files: list[SchoolFile],
@@ -324,18 +604,18 @@ def _confirm_before_agy(
 ) -> tuple[bool, list[str]]:
     """
     Fail-closed Datenschutz-Kontrollpunkt vor dem Senden an agy:
-    Zeigt exakt an, was gesendet wird (inkl. Vorschau der Schulnotizen), und erlaubt
-    Bestaetigung, schnelles Editieren oder Abbruch (lokal bleiben). Ohne TTY -> lokal bleiben!
+    Zeigt exakt an, welche lokal anonymisierten Clockodo-Aufgaben und Google-Drive-Schuldateien
+    an agy uebergeben werden. Ohne TTY -> lokal bleiben!
     """
     print("\n=== Datenschutz-Check (wird an agy gesendet) ===")
-    print("Betrieblicher Entwurf (lokal vorgefiltert):")
+    print(f"Betriebliche Aufgaben (lokal anonymisiert, {len(draft_bullets)} Eintraege):")
     for line in draft_bullets:
         print(f"  {line}")
     if school_files:
-        print(f"Berufsschul-Notizen aus Google Drive ({len(school_files)}, ohne Dateinamen an agy):")
+        print(f"Berufsschul-Dateien aus Google Drive ({len(school_files)}, direkt fuer agy freigegeben):")
         for sf in school_files:
             snippet = " ".join(sf.excerpt.split())[:100]
-            print(f"  - [{sf.matched_date}] ({sf.subject}): {snippet or '(kein Textauszug)'}")
+            print(f"  - [{sf.matched_date}] ({sf.subject}) {sf.filename}: {snippet or '(wird bei Bedarf direkt gelesen)'}")
     else:
         print("Berufsschul-Dateien: keine fuer diese KW gefunden")
 
@@ -346,7 +626,7 @@ def _confirm_before_agy(
     while True:
         try:
             ans = input(
-                f"\nAn agy ({agy_model}) zum Feinschliff senden? [J=Ja / e=Bearbeiten / n=Lokal bleiben]: "
+                f"\nAn agy ({agy_model}) zur Gruppierung & Formulierung senden? [J=Ja / e=Bearbeiten / n=Lokal bleiben]: "
             ).strip().lower()
         except EOFError:
             return False, draft_bullets
@@ -357,7 +637,7 @@ def _confirm_before_agy(
             return False, draft_bullets
         if ans in {"e", "edit", "b", "bearbeiten"}:
             draft_bullets = _edit_bullets_in_editor(draft_bullets)
-            print("\nAktualisierter Entwurf:")
+            print("\nAktualisierte Liste:")
             for line in draft_bullets:
                 print(f"  {line}")
             continue
@@ -391,22 +671,37 @@ def _check_overwrite_allowed(out_path: Path, force: bool, batch_mode: bool) -> t
     return False, "Nicht ueberschrieben."
 
 
-def _safety_scrub_bullets(bullets: list[str], customer_blocklist: list[str]) -> list[str]:
+def _safety_scrub_bullets(
+    bullets: list[str],
+    customer_blocklist: list[str],
+    preserve_meta_tag: bool = False,
+) -> list[str]:
     """
     Sicherheitsnetz nach dem LLM: prueft auf evtl. durchgerutschte Kundenbegriffe/Asset-Codes
     und greift nur ein, wenn tatsaechlich ein Treffer bereinigt werden muss.
     """
     cleaned: list[str] = []
     seen: set[str] = set()
+    meta_re = re.compile(r"^(\[\d+\s*min(?:\s*\|[^\]]+)?\])\s*(.*)$", flags=re.IGNORECASE)
     for ln in bullets:
         body = ln[2:] if ln.startswith("- ") else ln
+        meta_prefix = ""
+        if preserve_meta_tag:
+            m = meta_re.match(body.strip())
+            if m:
+                meta_prefix = m.group(1)
+                body = m.group(2)
         body = _sanitize_task_text(body)
         if customer_blocklist:
             body = scrub_customer_terms(body, customer_blocklist)
         body = _clean_orphaned_prepositions(body).strip(" .")
-        if body and body.lower() not in seen:
-            seen.add(body.lower())
-            cleaned.append(f"- {body}")
+        if not body:
+            continue
+        full = f"{meta_prefix} {body}".strip() if meta_prefix else body
+        dedupe_key = full.lower() if preserve_meta_tag else body.lower()
+        if dedupe_key not in seen:
+            seen.add(dedupe_key)
+            cleaned.append(f"- {full}")
     return cleaned or bullets
 
 
@@ -573,7 +868,7 @@ def _process_single_week(
             return None, reason
 
     days: list[DayReport] = []
-    weighted_entries: list[tuple[str, int]] = []
+    weighted_entries: list[tuple[str, int, str, str]] = []
     dates: list[str] = []
     customer_blocklist: list[str] = []
     week_monday: dt.date | None = None
@@ -614,7 +909,7 @@ def _process_single_week(
                 f"{report.skipped_internal} interne Bloecke ignoriert)"
             )
             for entry in report.entries:
-                weighted_entries.append((entry.task, entry.minutes))
+                weighted_entries.append((entry.task, entry.minutes, report.date or "", entry.category))
     else:
         files = collect_screenshots(args.inputs, last_n=args.last)
         if not files:
@@ -636,7 +931,7 @@ def _process_single_week(
                 f"{report.skipped_internal} interne Bloecke ignoriert)"
             )
             for entry in report.entries:
-                weighted_entries.append((entry.task, entry.minutes))
+                weighted_entries.append((entry.task, entry.minutes, report.date or "", entry.category))
 
         # Warnung, wenn Screenshots aus unterschiedlichen Wochen stammen
         distinct_weeks = {
@@ -709,7 +1004,15 @@ def _process_single_week(
     else:
         print("[2/4] Automatischer Google-Drive-Schulimport uebersprungen.")
 
-    # Stufe 1 (lokal): Grobfassung + dedizierter Datenschutz-Feinfilter via Ollama
+    # Kontext fuer natuerliche Abwechslung & persoenlichen Stil laden
+    prev_week_bullets = load_previous_week_bullets(out_path.parent, kw)
+    style_examples = load_style_examples(exclude_kw=kw)
+    if prev_week_bullets and kw:
+        print(f"  -> Vorwoche (KW {kw - 1:02d}) geladen ({len(prev_week_bullets)} Punkte fuer sprachliche Abwechslung).")
+    if style_examples:
+        print(f"  -> Persoenliche Stil-Historie geladen ({len(style_examples)} Woche(n)).")
+
+    # Stufe 1 (lokal): 1-Pass-Anonymisierung via Ollama -> Stufe 2: Gruppierung & Feinschliff via agy
     school_bullets: list[str] = []
     agy_succeeded = False
     anonymized_draft: list[str] = []
@@ -718,51 +1021,57 @@ def _process_single_week(
         print("[3/4] --no-llm aktiv: uebernehme gefilterte Zeilen direkt.")
         bullets = [f"- {t}" for t in weighted_tasks[: args.max_zeilen]]
         anonymized_draft = list(bullets)
-    else:
-        print(f"[3/4] Lokale Vorverarbeitung & Anonymisierung via Ollama ({args.model})...")
-        draft_bullets = format_tasks_with_ollama(
-            weighted_tasks,
-            model=args.model,
-            max_bullets=args.max_zeilen,
-        )
-
-        # Dedizierter lokaler Datenschutz-Durchlauf (fail-closed bei Fehler!)
-        print(f"  -> Lokaler Datenschutz-Feinfilter via Ollama ({args.model})...")
+    elif not args.no_agy:
+        print(f"[3/4] Lokale 1-Pass-Anonymisierung via Ollama ({args.model}) fuer {len(weighted_tasks)} Aufgaben...")
         anonymizer_ok = True
+        anonymized_tasks: list[str] = []
         try:
-            draft_bullets = anonymize_bullets_with_ollama(draft_bullets, model=args.model)
+            anonymized_tasks = anonymize_tasks_with_ollama(weighted_tasks, model=args.model)
+            anonymized_tasks = _safety_scrub_bullets(
+                anonymized_tasks,
+                customer_blocklist,
+                preserve_meta_tag=True,
+            )
+            anonymized_draft = list(anonymized_tasks)
         except Exception as exc:
             anonymizer_ok = False
             print(
-                f"  [WARNUNG] Lokaler Datenschutz-Feinfilter fehlgeschlagen ({exc}). "
+                f"  [WARNUNG] Lokaler Datenschutz-Filter fehlgeschlagen ({exc}). "
                 "Deaktiviere agy sicherheitshalber fuer diese Woche (fail-closed).",
                 file=sys.stderr,
             )
 
-        # Sicherheitsnetz gegen durchgerutschte Kundenbegriffe & Asset-Codes
-        draft_bullets = _safety_scrub_bullets(draft_bullets, customer_blocklist)
-        anonymized_draft = list(draft_bullets)
-
-        # Stufe 2 (optional): Feinschliff ueber agy (Gemini 4 Hydrogen)
-        use_agy = (not args.no_agy) and anonymizer_ok
+        use_agy = anonymizer_ok
         if use_agy and not args.yes:
-            use_agy, draft_bullets = _confirm_before_agy(draft_bullets, school_files, args.agy_model)
-            anonymized_draft = list(draft_bullets)
+            use_agy, anonymized_tasks = _confirm_before_agy(anonymized_tasks, school_files, args.agy_model)
+            anonymized_draft = list(anonymized_tasks)
 
         if use_agy:
-            print(f"  -> Starte Feinschliff ueber agy ({args.agy_model})...")
+            print(f"  -> Gruppierung & Feinschliff ueber agy ({args.agy_model})...")
             try:
                 bullets, school_bullets = polish_with_agy(
-                    draft_bullets,
+                    anonymized_tasks,
                     [asdict(sf) for sf in school_files],
                     agy_model=args.agy_model,
                     agy_effort=args.agy_effort,
                     max_betrieblich=args.max_zeilen,
+                    previous_week_bullets=prev_week_bullets,
+                    style_examples=style_examples,
                 )
                 agy_succeeded = True
             except Exception as exc:
-                print(f"Warnung: agy-Feinschliff fehlgeschlagen ({exc}). Nutze lokale Fassung.", file=sys.stderr)
-                bullets = draft_bullets
+                print(
+                    f"Warnung: agy-Feinschliff fehlgeschlagen ({exc}). Formuliere stattdessen lokal mit Ollama.",
+                    file=sys.stderr,
+                )
+                bullets = format_tasks_with_ollama(
+                    anonymized_tasks,
+                    model=args.model,
+                    max_bullets=args.max_zeilen,
+                    previous_week_bullets=prev_week_bullets,
+                    style_examples=style_examples,
+                )
+                bullets = _safety_scrub_bullets(bullets, customer_blocklist)
                 if school_files:
                     try:
                         school_bullets = summarize_school_with_ollama(
@@ -771,8 +1080,23 @@ def _process_single_week(
                     except Exception as sch_exc:
                         print(f"Warnung: Lokale Schul-Zusammenfassung fehlgeschlagen ({sch_exc}).", file=sys.stderr)
         else:
-            print("  -> Bleibe 100 % lokal (ohne agy).")
-            bullets = draft_bullets
+            print(f"  -> Bleibe 100 % lokal — formuliere mit Ollama ({args.model})...")
+            local_input = anonymized_tasks if anonymizer_ok else weighted_tasks
+            bullets = format_tasks_with_ollama(
+                local_input,
+                model=args.model,
+                max_bullets=args.max_zeilen,
+                previous_week_bullets=prev_week_bullets,
+                style_examples=style_examples,
+            )
+            if not anonymizer_ok:
+                try:
+                    bullets = anonymize_bullets_with_ollama(bullets, model=args.model)
+                except Exception as exc:
+                    print(f"  [WARNUNG] Lokaler Datenschutz-Feinfilter fehlgeschlagen ({exc}).", file=sys.stderr)
+            bullets = _safety_scrub_bullets(bullets, customer_blocklist)
+            if not anonymized_draft:
+                anonymized_draft = list(bullets)
             if school_files:
                 print(f"  -> Fasse {len(school_files)} Berufsschul-Datei(en) lokal mit Ollama ({args.model}) zusammen...")
                 try:
@@ -781,6 +1105,48 @@ def _process_single_week(
                     )
                 except Exception as sch_exc:
                     print(f"Warnung: Lokale Schul-Zusammenfassung fehlgeschlagen ({sch_exc}).", file=sys.stderr)
+    else:
+        print(f"[3/4] 100 % lokale Formulierung & Anonymisierung via Ollama ({args.model})...")
+        bullets = format_tasks_with_ollama(
+            weighted_tasks,
+            model=args.model,
+            max_bullets=args.max_zeilen,
+            previous_week_bullets=prev_week_bullets,
+            style_examples=style_examples,
+        )
+        print(f"  -> Lokaler Datenschutz-Feinfilter via Ollama ({args.model})...")
+        try:
+            bullets = anonymize_bullets_with_ollama(bullets, model=args.model)
+        except Exception as exc:
+            print(f"  [WARNUNG] Lokaler Datenschutz-Feinfilter fehlgeschlagen ({exc}).", file=sys.stderr)
+        bullets = _safety_scrub_bullets(bullets, customer_blocklist)
+        anonymized_draft = list(bullets)
+        if school_files:
+            print(f"  -> Fasse {len(school_files)} Berufsschul-Datei(en) lokal mit Ollama ({args.model}) zusammen...")
+            try:
+                school_bullets = summarize_school_with_ollama(
+                    [asdict(sf) for sf in school_files], model=args.model
+                )
+            except Exception as sch_exc:
+                print(f"Warnung: Lokale Schul-Zusammenfassung fehlgeschlagen ({sch_exc}).", file=sys.stderr)
+
+    # Schneller interaktiver Zeilen-Check vor dem PDF-Export (nur Einzelmodus mit TTY, ohne -y)
+    if not args.no_llm and not args.yes and not batch_mode and sys.stdin.isatty():
+        approved, bullets, school_bullets = _review_final_bullets(
+            bullets,
+            school_bullets,
+            editable_school=not bool(args.schule),
+        )
+        if not approved:
+            print("Abgebrochen, kein PDF geschrieben.")
+            return None, "Abgebrochen durch Benutzer"
+
+    # Persoenliche Stil-Historie mit den finalen anonymisierten Stichpunkten aktualisieren
+    if not args.no_llm and bullets:
+        try:
+            save_style_history(kw, bullets)
+        except Exception as exc:
+            print(f"  [Hinweis] Stil-Historie konnte nicht gespeichert werden ({exc}).", file=sys.stderr)
 
     # Trainingsdaten nur speichern, wenn vollstaendig anonymisiert und hochwertig (agy oder manuell bestaetigt)
     if args.save_training and bullets and anonymized_draft and (agy_succeeded or args.no_agy):
@@ -863,6 +1229,7 @@ def _process_single_week(
 
 
 def main() -> None:
+    _configure_console_utf8()
     args = parse_args()
 
     if args.setup_clockodo:

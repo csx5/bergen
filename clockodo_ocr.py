@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,7 @@ class TimeEntry:
     minutes: int
     duration_str: str
     time_range: str = ""
+    category: str = ""
 
 
 @dataclass
@@ -59,19 +62,47 @@ class DayReport:
     skipped_internal: int = 0
 
 
+def _find_tesseract_bin() -> str:
+    """Findet die Tesseract-Binary (PATH sowie typische Windows-Installationspfade)."""
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    if sys.platform == "win32":
+        candidates = [
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tesseract-OCR" / "tesseract.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Tesseract-OCR" / "tesseract.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Tesseract-OCR" / "tesseract.exe",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+    return "tesseract"
+
+
 def _run_tesseract(img: Image.Image, lang: str = "deu+eng", psm: int = 6, tsv: bool = False) -> str:
-    with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
-        img.save(tmp.name)
-        cmd = ["tesseract", tmp.name, "stdout", "-l", lang, "--psm", str(psm)]
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        img.save(str(tmp_path))
+        cmd = [_find_tesseract_bin(), str(tmp_path), "stdout", "-l", lang, "--psm", str(psm)]
         if tsv:
             cmd.append("tsv")
         try:
             out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=30)
         except FileNotFoundError as exc:
-            raise RuntimeError("Tesseract OCR nicht gefunden. Bitte Paket 'tesseract' installieren.") from exc
+            hint = (
+                "Bitte 'install.ps1 -WithOcr' ausfuehren oder Tesseract-OCR installieren."
+                if sys.platform == "win32"
+                else "Bitte Paket 'tesseract' installieren (oder './install.sh --with-ocr')."
+            )
+            raise RuntimeError(f"Tesseract OCR nicht gefunden. {hint}") from exc
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("Tesseract OCR hat das Zeitlimit (30s) ueberschritten.") from exc
         return out.decode("utf-8", errors="replace")
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _parse_tsv_lines(tsv_text: str) -> list[dict]:

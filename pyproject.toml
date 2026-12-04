@@ -1,10 +1,11 @@
 [project]
 name = "berichtsheft"
-version = "1.0.0"
+version = "1.0.1"
 description = "Lokaler Clockodo (Read-Only API / Screenshots) + Google Drive zu IHK-Berichtsheft-PDF Generator"
 requires-python = ">=3.11"
 dependencies = [
     "pillow>=11.0.0",
     "pymupdf>=1.25.0",
     "requests>=2.32.0",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]

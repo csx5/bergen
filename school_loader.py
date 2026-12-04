@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import os
 import re
+import shutil
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
@@ -20,8 +23,61 @@ from typing import Optional
 import pymupdf
 
 
-GDRIVE_MOUNT_ROOT = Path.home() / "GoogleDrive"
-DEFAULT_SCHOOL_DIR = GDRIVE_MOUNT_ROOT / "Ausbildung"
+def detect_gdrive_root() -> Path:
+    """Erkennt das lokale Google-Drive-Wurzelverzeichnis (Linux/macOS & Windows Google Drive for Desktop)."""
+    env_override = os.environ.get("BERICHTSHEFT_GDRIVE_DIR", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+
+    home = Path.home()
+    if sys.platform == "win32":
+        # Google Drive for Desktop (typischerweise G:\Meine Ablage oder G:\My Drive)
+        drive_order = ["G"] + [c for c in "DEFHIJKLMNOPQRSTUVWXYZ" if c != "G"]
+        for letter in drive_order:
+            for sub in ("Meine Ablage", "My Drive"):
+                cand = Path(f"{letter}:\\{sub}")
+                if (cand / "Ausbildung").is_dir():
+                    return cand
+        for letter in drive_order:
+            for sub in ("Meine Ablage", "My Drive"):
+                cand = Path(f"{letter}:\\{sub}")
+                if cand.is_dir():
+                    return cand
+        for local_cand in (home / "GoogleDrive", home / "Google Drive"):
+            if local_cand.is_dir():
+                return local_cand
+        return home / "GoogleDrive"
+
+    for cand in (home / "GoogleDrive", home / "Google Drive"):
+        if cand.is_dir():
+            return cand
+    return home / "GoogleDrive"
+
+
+def detect_default_school_dir() -> Path:
+    """Erkennt den Standard-Berufsschulordner plattformuebergreifend."""
+    env_override = os.environ.get("BERICHTSHEFT_SCHOOL_DIR", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+
+    gdrive_ausbildung = detect_gdrive_root() / "Ausbildung"
+    if gdrive_ausbildung.is_dir():
+        return gdrive_ausbildung
+
+    if sys.platform == "win32":
+        home = Path.home()
+        for alt in (
+            home / "OneDrive" / "Ausbildung",
+            home / "Documents" / "Ausbildung",
+            home / "Dokumente" / "Ausbildung",
+        ):
+            if alt.is_dir():
+                return alt
+    return gdrive_ausbildung
+
+
+GDRIVE_MOUNT_ROOT = detect_gdrive_root()
+DEFAULT_SCHOOL_DIR = detect_default_school_dir()
 EXCLUDED_DIRS = {"arbeit", "berichtsheft"}
 SUPPORTED_EXTS = {".docx", ".pptx", ".pdf", ".txt", ".md"}
 
@@ -78,6 +134,7 @@ class SchoolFile:
     filename: str
     matched_date: str
     excerpt: str
+    file_path: str = ""
 
 
 def check_rlp_school_holiday(week_monday: dt.date) -> Optional[str]:
@@ -249,6 +306,9 @@ def _load_bytes(path: Path) -> bytes:
     except OSError:
         pass
 
+    if not shutil.which("rclone"):
+        return b""
+
     try:
         rel = path.resolve().relative_to(GDRIVE_MOUNT_ROOT.resolve())
         res = subprocess.run(
@@ -272,7 +332,26 @@ def _read_zip_xml_safely(zf: zipfile.ZipFile, member_name: str) -> Optional[ET.E
     return ET.fromstring(zf.read(member_name))
 
 
-def _read_docx_text(path: Path, max_chars: int = 1800) -> str:
+def _is_docx_priority_paragraph(p: ET.Element) -> bool:
+    """Erkennt Ueberschriften, Aufzaehlungen und fett markierte Absaetze in DOCX-XML."""
+    for elem in p.iter():
+        tag = elem.tag
+        if tag.endswith("}pStyle"):
+            for val in elem.attrib.values():
+                low = str(val).lower()
+                if any(k in low for k in ("heading", "berschrift", "title", "titel", "list")):
+                    return True
+        elif tag.endswith("}numPr"):
+            return True
+        elif tag.endswith("}b"):
+            # <w:b w:val="0"/> oder "false" ausschliessen
+            vals = [str(v).lower() for v in elem.attrib.values()]
+            if not vals or any(v not in {"0", "false"} for v in vals):
+                return True
+    return False
+
+
+def _read_docx_text(path: Path, max_chars: int = 4000) -> str:
     data = _load_bytes(path)
     if not data:
         return ""
@@ -283,14 +362,29 @@ def _read_docx_text(path: Path, max_chars: int = 1800) -> str:
             root = _read_zip_xml_safely(zf, "word/document.xml")
             if root is None:
                 return ""
-        paragraphs: list[str] = []
+        priority_lines: list[str] = []
+        body_lines: list[str] = []
         for p in root.iter():
             if p.tag.endswith("}p"):
                 texts = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
                 line = "".join(texts).strip()
-                if line:
-                    paragraphs.append(line)
-        return _sanitize_school_excerpt("\n".join(paragraphs))[:max_chars]
+                if not line:
+                    continue
+                if _is_docx_priority_paragraph(p):
+                    priority_lines.append(line)
+                else:
+                    body_lines.append(line)
+
+        # Struktur (Ueberschriften/Fett/Listen) zuerst, danach Fliesstext bis zum Limit
+        combined: list[str] = []
+        if priority_lines:
+            combined.append("[Kernpunkte / Ueberschriften]")
+            combined.extend(priority_lines)
+        if body_lines:
+            if priority_lines:
+                combined.append("[Weitere Notizen]")
+            combined.extend(body_lines)
+        return _sanitize_school_excerpt("\n".join(combined))[:max_chars]
     except Exception:
         return ""
 
@@ -300,7 +394,7 @@ def _pptx_slide_number(name: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _read_pptx_text(path: Path, max_chars: int = 1800) -> str:
+def _read_pptx_text(path: Path, max_chars: int = 4000) -> str:
     data = _load_bytes(path)
     if not data:
         return ""
@@ -311,7 +405,7 @@ def _read_pptx_text(path: Path, max_chars: int = 1800) -> str:
                 (n for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)),
                 key=_pptx_slide_number,
             )
-            for sname in slide_names[:15]:
+            for sname in slide_names[:25]:
                 root = _read_zip_xml_safely(zf, sname)
                 if root is None:
                     continue
@@ -323,14 +417,14 @@ def _read_pptx_text(path: Path, max_chars: int = 1800) -> str:
         return ""
 
 
-def _read_pdf_text(path: Path, max_chars: int = 1800) -> str:
+def _read_pdf_text(path: Path, max_chars: int = 4000) -> str:
     data = _load_bytes(path)
     if not data:
         return ""
     try:
         with pymupdf.open(stream=data, filetype="pdf") as doc:
             parts = []
-            for page in doc[:5]:
+            for page in doc[:12]:
                 txt = page.get_text("text").strip()
                 if txt:
                     parts.append(txt)
@@ -339,7 +433,7 @@ def _read_pdf_text(path: Path, max_chars: int = 1800) -> str:
         return ""
 
 
-def _read_file_excerpt(path: Path, max_chars: int = 1500) -> str:
+def _read_file_excerpt(path: Path, max_chars: int = 4000) -> str:
     ext = path.suffix.lower()
     if ext == ".docx":
         return _read_docx_text(path, max_chars=max_chars)
@@ -405,6 +499,7 @@ def find_school_files_for_week(
                         filename=path.name,
                         matched_date=file_date.isoformat(),
                         excerpt=excerpt,
+                        file_path=str(path),
                     )
                 )
 
