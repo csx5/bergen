@@ -348,6 +348,28 @@ def test_09_json_extraction_and_weighted_aggregation() -> None:
             raise AssertionError("OOM-Fehler haette RuntimeError werfen muessen")
         except RuntimeError as exc:
             assert "qwen3:4b" in str(exc) and "more system memory" in str(exc)
+
+    # Ollama CUDA/PTX-Treiberfehler wechselt automatisch auf CPU-Modus (num_gpu=0)
+    fake_cuda = MagicMock()
+    fake_cuda.status_code = 500
+    fake_cuda.json.return_value = {
+        "error": "llama-server process has terminated: exit status 0xc0000409: CUDA error: the provided PTX was compiled with an unsupported toolchain."
+    }
+    fake_cpu_ok = MagicMock()
+    fake_cpu_ok.status_code = 200
+    fake_cpu_ok.json.return_value = {"message": {"content": "- Wartung durchgefuehrt"}}
+    old_cpu_flag = llm_writer._FORCE_OLLAMA_CPU
+    try:
+        llm_writer._FORCE_OLLAMA_CPU = False
+        with patch("llm_writer.requests.post", side_effect=[fake_cuda, fake_cpu_ok]) as mock_post:
+            res = llm_writer._ollama_chat_request("http://127.0.0.1:11434/api/chat", q3_payload, timeout=10)
+            assert res["message"]["content"] == "- Wartung durchgefuehrt"
+            assert mock_post.call_count == 2
+            retry_payload = mock_post.call_args_list[1].kwargs["json"]
+            assert retry_payload["options"]["num_gpu"] == 0
+            assert llm_writer._FORCE_OLLAMA_CPU is True
+    finally:
+        llm_writer._FORCE_OLLAMA_CPU = old_cpu_flag
     assert llm_writer._clean_llm_output("<think>Geheimer Gedanke</think>\n- Einrichtung abgeschlossen") == [
         "- Einrichtung abgeschlossen"
     ]

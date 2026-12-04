@@ -47,6 +47,7 @@ from llm_writer import (
     anonymize_tasks_with_ollama,
     build_user_prompt,
     format_tasks_with_ollama,
+    is_agy_available,
     polish_with_agy,
     summarize_school_with_ollama,
 )
@@ -410,10 +411,10 @@ def save_style_history(
 
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=".style_history_", suffix=".tmp", dir=str(history_path.parent))
     try:
-        os.chmod(tmp_name, 0o600)
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
             for rec in records:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        os.chmod(tmp_name, stat.S_IRUSR | stat.S_IWUSR)
         os.replace(tmp_name, history_path)
         os.chmod(history_path, stat.S_IRUSR | stat.S_IWUSR)
     except Exception:
@@ -1017,11 +1018,15 @@ def _process_single_week(
     agy_succeeded = False
     anonymized_draft: list[str] = []
 
+    agy_available = (not args.no_agy) and is_agy_available()
+    if not args.no_agy and not agy_available:
+        print("  [Info] agy ist auf diesem System nicht installiert -> nutze automatisch 100 % lokalen Ollama-Modus.")
+
     if args.no_llm:
         print("[3/4] --no-llm aktiv: uebernehme gefilterte Zeilen direkt.")
         bullets = [f"- {t}" for t in weighted_tasks[: args.max_zeilen]]
         anonymized_draft = list(bullets)
-    elif not args.no_agy:
+    elif agy_available:
         print(f"[3/4] Lokale 1-Pass-Anonymisierung via Ollama ({args.model}) fuer {len(weighted_tasks)} Aufgaben...")
         anonymizer_ok = True
         anonymized_tasks: list[str] = []

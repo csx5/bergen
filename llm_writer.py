@@ -58,6 +58,28 @@ AGY_BIN = _resolve_agy_bin()
 DEFAULT_AGY_MODEL = "gemini-4-hydrogen-low"
 DEFAULT_AGY_EFFORT = "low"
 
+# Wird automatisch aktiviert, wenn Ollama einen GPU-/CUDA-/PTX-Treiberfehler meldet
+_FORCE_OLLAMA_CPU = os.environ.get("BERICHTSHEFT_OLLAMA_CPU", "").strip().lower() in {"1", "true", "yes"}
+_GPU_ERROR_MARKERS = (
+    "cuda",
+    "ptx",
+    "vulkan",
+    "rocm",
+    "cublas",
+    "0xc0000409",
+    "llama-server process has terminated",
+    "llama runner process has terminated",
+    "unsupported toolchain",
+)
+
+
+def is_agy_available() -> bool:
+    """Prueft, ob die agy-CLI auf diesem System tatsaechlich vorhanden ist."""
+    if shutil.which("agy"):
+        return True
+    p = Path(AGY_BIN)
+    return p.is_file()
+
 MAX_SCHOOL_CONTEXT_CHARS_OFFLINE = 10000
 MAX_SCHOOL_CONTEXT_CHARS_AGY = 24000
 
@@ -84,6 +106,8 @@ def _ollama_chat_payload(
         "num_predict": num_predict,
         "num_ctx": num_ctx,
     }
+    if _FORCE_OLLAMA_CPU:
+        options["num_gpu"] = 0
     if top_p is not None:
         options["top_p"] = top_p
 
@@ -98,20 +122,48 @@ def _ollama_chat_payload(
     return payload
 
 
+def _extract_ollama_error(resp: requests.Response) -> str:
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            detail = str(body.get("error") or "").strip()
+    except Exception:
+        detail = resp.text.strip()[:300]
+    return detail or resp.reason or f"HTTP {resp.status_code}"
+
+
 def _ollama_chat_request(ollama_url: str, payload: dict, timeout: int) -> dict:
-    """Sendet einen Chat-Request an Ollama und gibt bei HTTP-Fehlern die echte Ollama-Meldung aus."""
+    """
+    Sendet einen Chat-Request an Ollama.
+    Bei GPU-/CUDA-/PTX-Treiberfehlern (z. B. veralteter NVIDIA-Treiber unter Windows)
+    erfolgt automatisch ein sauberer Fallback auf CPU-Modus (num_gpu=0).
+    """
+    global _FORCE_OLLAMA_CPU
+
     resp = requests.post(ollama_url, json=payload, timeout=timeout)
     if resp.status_code >= 400:
-        detail = ""
-        try:
-            body = resp.json()
-            if isinstance(body, dict):
-                detail = str(body.get("error") or "").strip()
-        except Exception:
-            detail = resp.text.strip()[:300]
-        if not detail:
-            detail = resp.reason or f"HTTP {resp.status_code}"
+        detail = _extract_ollama_error(resp)
         low = detail.lower()
+        opts = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+
+        # Automatischer CPU-Fallback bei CUDA/PTX/GPU-Treiber-Absturz
+        if opts.get("num_gpu") != 0 and any(m in low for m in _GPU_ERROR_MARKERS):
+            _FORCE_OLLAMA_CPU = True
+            print(
+                "  [Hinweis] Ollama GPU/CUDA-Treiberfehler erkannt -> wechsle automatisch auf CPU-Modus (num_gpu=0)...",
+                file=sys.stderr,
+            )
+            cpu_payload = dict(payload)
+            cpu_opts = dict(opts)
+            cpu_opts["num_gpu"] = 0
+            cpu_payload["options"] = cpu_opts
+            resp = requests.post(ollama_url, json=cpu_payload, timeout=max(timeout, 300))
+            if resp.status_code < 400:
+                return resp.json()
+            detail = _extract_ollama_error(resp)
+            low = detail.lower()
+
         model_name = str(payload.get("model") or DEFAULT_MODEL)
         if any(k in low for k in ("more system memory", "out of memory", "unable to allocate", "not enough memory")):
             raise RuntimeError(
@@ -497,7 +549,7 @@ def summarize_school_with_ollama(
     model: str = DEFAULT_MODEL,
     max_bullets: int = 7,
     ollama_url: str = OLLAMA_URL,
-    timeout: int = 120,
+    timeout: int = 240,
 ) -> list[str]:
     """Lokale Offline-Zusammenfassung der Berufsschul-Dateien ueber Ollama."""
     if not school_files:
